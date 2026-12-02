@@ -10,6 +10,7 @@ ZS_NOTICE_FILE="$ZS_STATE_DIR/notice"
 ZS_NEW_SESSION_LABEL=$'\033[1;7;94m✚ Add New Session\033[0m'
 ZS_NEW_SESSION_LABEL_CLEAN='✚ Add New Session'
 HEADER=$'a attach   k kill   d delete\nf force    r rename / search'
+HEADER_TTY=$'a attach   A attach+fs  k kill   d delete\nf force    r rename     / search'
 DELETE_HINT='d only deletes exited sessions; press k first'
 
 _safe_session_arg() {
@@ -128,12 +129,41 @@ _session_name_exists() {
     [[ -f "$ZS_EXITED_FILE" ]] && grep -Fxq -- "$s" "$ZS_EXITED_FILE"
 }
 
-_find_session_window_id() {
+_run_local_wmctrl() {
+    command -v wmctrl >/dev/null 2>&1 || return 1
+    if [[ "${DISPLAY:-}" == :* ]] && wmctrl -m >/dev/null 2>&1; then
+        wmctrl "$@"
+        return $?
+    fi
+    local sock d xauth
+    local -a auths=("${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gdm/Xauthority" "$HOME/.Xauthority" "")
+    for sock in /tmp/.X11-unix/X*; do
+        [[ -S "$sock" ]] || continue
+        d=":${sock##*X}"
+        for xauth in "${auths[@]}"; do
+            if [[ -n "$xauth" && ! -r "$xauth" ]]; then
+                continue
+            fi
+            if [[ -n "$xauth" ]]; then
+                if DISPLAY="$d" XAUTHORITY="$xauth" wmctrl -m >/dev/null 2>&1; then
+                    DISPLAY="$d" XAUTHORITY="$xauth" wmctrl "$@"
+                    return $?
+                fi
+            else
+                if DISPLAY="$d" wmctrl -m >/dev/null 2>&1; then
+                    DISPLAY="$d" wmctrl "$@"
+                    return $?
+                fi
+            fi
+        done
+    done
+    return 1
+}
+
+_find_session_window_ids() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
-    command -v wmctrl >/dev/null 2>&1 || return 1
-
-    wmctrl -lx 2>/dev/null | ZS_TARGET="$s" awk '
+    _run_local_wmctrl -lx 2>/dev/null | ZS_TARGET="$s" awk '
         BEGIN { name = ENVIRON["ZS_TARGET"] }
         $3 ~ /ghostty/ {
             title = ""
@@ -142,17 +172,34 @@ _find_session_window_id() {
             }
             if (title == "zs-" name || title == "zs:" name || title == name || index(title, name " |") == 1) {
                 print $1
-                exit
             }
         }
     '
+}
+
+_find_session_window_id() {
+    _find_session_window_ids "${1:-}" | head -n 1
 }
 
 _focus_session_window() {
     local win_id
     win_id=$(_find_session_window_id "${1:-}") || return 1
     [[ -n "$win_id" ]] || return 1
-    wmctrl -ia "$win_id" >/dev/null 2>&1
+    _run_local_wmctrl -ia "$win_id" >/dev/null 2>&1
+}
+
+_fullscreen_session_window() {
+    local s="${1:-}" win_id changed=0
+    [[ -n "$s" ]] || return 1
+    while IFS= read -r win_id; do
+        [[ -z "$win_id" ]] && continue
+        _run_local_wmctrl -i -r "$win_id" -b remove,hidden >/dev/null 2>&1 || true
+        if _run_local_wmctrl -i -r "$win_id" -b add,fullscreen >/dev/null 2>&1; then
+            changed=1
+        fi
+    done < <(_find_session_window_ids "$s")
+    (( changed == 1 )) && sleep 0.1
+    return 0
 }
 
 _rename_session_window() {
@@ -160,7 +207,7 @@ _rename_session_window() {
     local old="${1:-}" new="${2:-}" win_id
     win_id=$(_find_session_window_id "$old") || return 0
     [[ -n "$win_id" ]] || return 0
-    wmctrl -i -r "$win_id" -T "zs-$new" >/dev/null 2>&1 || true
+    _run_local_wmctrl -i -r "$win_id" -T "zs-$new" >/dev/null 2>&1 || true
 }
 
 _use_tty_mode() {
@@ -283,11 +330,22 @@ _show_notice_if_any() {
 }
 
 # ── Launch ─────────────────────────────────────────────────────────────────────
-if [[ "${1:-}" == "-t" || "${1:-}" == "--tty" || "${1:-}" == "--in-place" ]]; then
-    export ZS_TTY=1
-    export ZS_INNER=1
-    shift
-fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -t|--tty|--in-place)
+            export ZS_TTY=1
+            export ZS_INNER=1
+            shift
+            ;;
+        -F|--fullscreen-host)
+            export ZS_FULLSCREEN_HOST=1
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 
 if [[ -z "${ZS_INNER:-}" && $# -eq 0 ]]; then
     if _use_tty_mode; then
@@ -526,14 +584,18 @@ if [[ "${1:-}" =~ ^--(kill|delete|force)$ ]]; then
     exit 0
 fi
 
-if [[ "${1:-}" == "--attach" ]]; then
+if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
+    attach_fs=0
+    [[ "${1:-}" == "--attach-fullscreen" ]] && attach_fs=1
     s=$(_name "${2:-}")
     [[ -z "$s" ]] && exit 0
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
         s=$(_next_session_name)
         if [[ "${ZS_TTY:-0}" == "1" ]]; then
             _unmark_exited "$s"
-            [[ -n "${ZS_TARGET_FILE:-}" ]] && printf '%s\n' "$s" > "$ZS_TARGET_FILE"
+            if [[ -n "${ZS_TARGET_FILE:-}" ]]; then
+                printf '%s\n%s\n' "$s" "$attach_fs" > "$ZS_TARGET_FILE"
+            fi
             exit 0
         fi
         _open_session "$s"
@@ -541,7 +603,9 @@ if [[ "${1:-}" == "--attach" ]]; then
     fi
     if [[ "${ZS_TTY:-0}" == "1" ]]; then
         _unmark_exited "$s"
-        [[ -n "${ZS_TARGET_FILE:-}" ]] && printf '%s\n' "$s" > "$ZS_TARGET_FILE"
+        if [[ -n "${ZS_TARGET_FILE:-}" ]]; then
+            printf '%s\n%s\n' "$s" "$attach_fs" > "$ZS_TARGET_FILE"
+        fi
         exit 0
     fi
     if _session_is_active "$s" && _focus_session_window "$s"; then
@@ -612,7 +676,7 @@ fi
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     cat <<'EOF'
-Usage: zs [-t | --tty | --in-place]
+Usage: zs [-t | --tty | --in-place] [-F | --fullscreen-host]
 
 Opens the Zellij session manager UI in a dedicated Ghostty window, or directly
 in the current terminal when running over SSH, without a graphical display, or
@@ -620,10 +684,15 @@ with --tty.
 
 Options:
   -t, --tty, --in-place   Run in the current terminal without Ghostty
+  -F, --fullscreen-host   Fullscreen matching host Ghostty window before SSH attach
   -h, --help              Show this help
+
+Environment:
+  ZS_FULLSCREEN_HOST=1    Same as --fullscreen-host
 
 Keys inside zs:
   a        attach / resurrect selected session
+  A        (SSH/TTY) fullscreen host Ghostty window, then attach / switch
   k        kill selected session(s); keep as exited
   d        delete selected exited session(s)
   f        force-delete selected session(s) and stale state
@@ -650,6 +719,14 @@ trap 'rm -f "${ZS_TARGET_FILE:-}"; stty sane 2>/dev/null; tput cnorm 2>/dev/null
 
 sessions=$("$SCRIPT" --list-sessions)
 
+if [[ "${ZS_TTY:-0}" == "1" ]]; then
+    fzf_header="$HEADER_TTY"
+    search_keys="a,A,k,d,f,r,/"
+else
+    fzf_header="$HEADER"
+    search_keys="a,k,d,f,r,/"
+fi
+
 fzf_args=(
     --multi
     --ansi
@@ -657,14 +734,14 @@ fzf_args=(
     --layout=reverse
     --border
     --prompt="zellij > "
-    --header="$HEADER"
+    --header="$fzf_header"
     --preview="timeout 6 \"$SCRIPT\" --preview {} 2>/dev/null || echo '(preview timeout)'"
     --preview-window="right:50%:wrap"
     --bind="ctrl-c:abort"
     --bind="return:toggle"
     --bind="ctrl-a:select-all"
-    --bind="esc:track+disable-search+clear-query+rebind(a,k,d,f,r,/)+change-prompt(zellij > )"
-    --bind="/:enable-search+unbind(a,k,d,f,r,/)+change-prompt(search > )"
+    --bind="esc:track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )"
+    --bind="/:enable-search+unbind($search_keys)+change-prompt(search > )"
     --bind="k:execute-silent(\"$SCRIPT\" --kill {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all"
     --bind="d:execute-silent(\"$SCRIPT\" --delete {+})+reload(\"$SCRIPT\" --list-sessions)+refresh-preview+deselect-all"
     --bind="f:execute-silent(\"$SCRIPT\" --force {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all"
@@ -672,7 +749,10 @@ fzf_args=(
 )
 
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
-    fzf_args+=(--bind="a:execute-silent(\"$SCRIPT\" --attach {})+abort")
+    fzf_args+=(
+        --bind="a:execute-silent(\"$SCRIPT\" --attach {})+abort"
+        --bind="A:execute-silent(\"$SCRIPT\" --attach-fullscreen {})+abort"
+    )
 else
     clear
     fzf_args+=(
@@ -688,11 +768,18 @@ tput cnorm 2>/dev/null
 
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     target=""
+    target_fs=0
     if [[ -n "${ZS_TARGET_FILE:-}" && -f "$ZS_TARGET_FILE" ]]; then
-        IFS= read -r target < "$ZS_TARGET_FILE" || true
+        {
+            IFS= read -r target || true
+            IFS= read -r target_fs || true
+        } < "$ZS_TARGET_FILE"
         rm -f "$ZS_TARGET_FILE"
     fi
     if [[ -n "$target" ]]; then
+        if [[ "$target_fs" == "1" || "${ZS_FULLSCREEN_HOST:-0}" == "1" ]]; then
+            _fullscreen_session_window "$target"
+        fi
         _attach_in_tty "$target"
     fi
     exit 0
