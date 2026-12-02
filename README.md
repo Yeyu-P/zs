@@ -83,14 +83,14 @@ zs --tty
 
 In SSH / `--tty` mode, `zs` runs directly in your current terminal (restoring your screen on `Ctrl-C`), and pressing `a` attaches/resurrects in place—or switches sessions with `zellij action switch-session` if you are already inside Zellij.
 
-If the host PC still has a smaller Ghostty window attached to the same session, press `A` (or launch with `zs -F` / `zs --fullscreen-host` / `ZS_FULLSCREEN_HOST=1`) to fullscreen the matching Ghostty window on the host's local X11 display before attaching so your SSH client can resize freely.
+If the host PC still has a smaller Ghostty window attached to the same session, press `A` (or launch with `zs -F` / `zs --maximize-host` / `ZS_MAXIMIZE_HOST=1`) to maximize the matching Ghostty window on the host's local X11 display before attaching so your SSH client can resize freely (and `Super+Down` on the PC restores it normally).
 
 ### Keys
 
 | Key | Action |
 | --- | --- |
 | `a` | Attach, focus window, or resurrect selected session |
-| `A` | *(SSH/TTY)* Fullscreen matching host Ghostty window, then attach / switch |
+| `A` | *(SSH/TTY)* Maximize matching host Ghostty window, then attach / switch |
 | `k` | Kill selected session(s) and keep as `(exited)` |
 | `d` | Delete selected exited session(s) |
 | `f` | Force-delete selected session(s) and stale server/socket/cache state |
