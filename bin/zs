@@ -2,7 +2,8 @@
 # zs — Zellij session manager
 
 SCRIPT=$(realpath "$0")
-ZS_GHOSTTY_ENV=(env GHOSTTY_AUTO_ZELLIJ=0 ZS_SUPPRESS_AUTO_ZELLIJ=1)
+ZS_MANAGER_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID ZS_SUPPRESS_AUTO_ZELLIJ=1)
+ZS_SESSION_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_SUPPRESS_AUTO_ZELLIJ)
 ZS_STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zs"
 ZS_EXITED_FILE="$ZS_STATE_DIR/exited-sessions"
 ZS_NOTICE_FILE="$ZS_STATE_DIR/notice"
@@ -10,6 +11,23 @@ ZS_NEW_SESSION_LABEL=$'\033[1;7;94m✚ Add New Session\033[0m'
 ZS_NEW_SESSION_LABEL_CLEAN='✚ Add New Session'
 HEADER=$'a attach   k kill   d delete\nf force    r rename / search'
 DELETE_HINT='d only deletes exited sessions; press k first'
+
+_safe_session_arg() {
+    local s="${1:-}"
+    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* && "$s" != *[[:space:]]* ]]
+}
+
+_valid_session_name() {
+    local s="${1:-}"
+    [[ "$s" != "_zs" ]] && _safe_session_arg "$s"
+}
+
+_kdl_escape() {
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
 
 _name() {
     local clean
@@ -20,58 +38,72 @@ _name() {
 
 _purge_session_info() {
     local s="${1:-}"
-    case "$s" in
-        ""|.*|*/*|*..*) return 0 ;;
-    esac
+    _safe_session_arg "$s" || return 0
     rm -rf -- "${XDG_CACHE_HOME:-$HOME/.cache}/zellij/contract_version_1/session_info/$s"
 }
 
+_purge_session_socket() {
+    local s="${1:-}" runtime_dir
+    _safe_session_arg "$s" || return 0
+    runtime_dir="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
+    rm -f -- "$runtime_dir/zellij/contract_version_1/$s"
+}
+
 _mark_exited() {
-    local s="${1:-}"
-    case "$s" in
-        ""|.*|*/*|*..*) return 0 ;;
-    esac
+    local s="${1:-}" tmp
+    _valid_session_name "$s" || return 0
     mkdir -p "$ZS_STATE_DIR"
-    { grep -Fxv -- "$s" "$ZS_EXITED_FILE" 2>/dev/null || true; printf '%s\n' "$s"; } \
-        > "$ZS_EXITED_FILE.tmp"
-    mv "$ZS_EXITED_FILE.tmp" "$ZS_EXITED_FILE"
+    tmp=$(mktemp "$ZS_STATE_DIR/.exited.XXXXXX") || return 0
+    { grep -Fxv -- "$s" "$ZS_EXITED_FILE" 2>/dev/null || true; printf '%s\n' "$s"; } > "$tmp"
+    mv "$tmp" "$ZS_EXITED_FILE"
 }
 
 _unmark_exited() {
-    local s="${1:-}"
+    local s="${1:-}" tmp
     [[ -f "$ZS_EXITED_FILE" ]] || return 0
-    grep -Fxv -- "$s" "$ZS_EXITED_FILE" > "$ZS_EXITED_FILE.tmp" 2>/dev/null || true
-    mv "$ZS_EXITED_FILE.tmp" "$ZS_EXITED_FILE"
+    tmp=$(mktemp "$ZS_STATE_DIR/.exited.XXXXXX") || return 0
+    grep -Fxv -- "$s" "$ZS_EXITED_FILE" > "$tmp" 2>/dev/null || true
+    mv "$tmp" "$ZS_EXITED_FILE"
 }
 
 _kill_stale_server() {
     local s="${1:-}" pid cmd
-    case "$s" in
-        ""|.*|*/*|*..*) return 0 ;;
-    esac
+    local -a pids=()
+    _safe_session_arg "$s" || return 0
     while read -r pid; do
         [[ -z "$pid" ]] && continue
         cmd=$(ps -p "$pid" -o args= 2>/dev/null || true)
         case "$cmd" in
             *"zellij --server "*/contract_version_1/"$s")
                 kill "$pid" 2>/dev/null || true
+                pids+=("$pid")
                 ;;
         esac
-    done < <(pgrep -f "zellij --server .*/contract_version_1/$s$" 2>/dev/null || true)
+    done < <(pgrep -f "zellij --server .*/contract_version_1/" 2>/dev/null || true)
+
+    if (( ${#pids[@]} > 0 )); then
+        local i=0 alive
+        while (( i++ < 5 )); do
+            alive=0
+            for pid in "${pids[@]}"; do
+                kill -0 "$pid" 2>/dev/null && alive=1
+            done
+            (( alive == 0 )) && break
+            sleep 0.1
+        done
+        for pid in "${pids[@]}"; do
+            kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+        done
+    fi
 }
 
 _delete_session_completely() {
     local s="${1:-}"
+    _safe_session_arg "$s" || return 0
     zellij delete-session --force "$s" >/dev/null 2>&1 || true
     _kill_stale_server "$s"
-    sleep 0.1
+    _purge_session_socket "$s"
     _purge_session_info "$s"
-}
-
-_current_session() {
-    zellij ls 2>/dev/null \
-        | sed 's/\x1b\[[0-9;]*m//g' \
-        | awk '/\(current\)/{print $1; exit}'
 }
 
 _clean_zellij_ls() {
@@ -81,44 +113,53 @@ _clean_zellij_ls() {
 _session_is_active() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
-    _clean_zellij_ls | awk -v name="$s" '$1 == name && $0 !~ /EXITED/ { found=1 } END { exit found ? 0 : 1 }'
+    _clean_zellij_ls | ZS_TARGET="$s" awk '
+        $1 == ENVIRON["ZS_TARGET"] && substr($0, length($1) + 1) !~ /\(EXITED/ { found=1 }
+        END { exit found ? 0 : 1 }
+    '
 }
 
 _session_name_exists() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
-    if _clean_zellij_ls | awk -v name="$s" '$1 == name { found=1 } END { exit found ? 0 : 1 }'; then
+    if _clean_zellij_ls | ZS_TARGET="$s" awk '$1 == ENVIRON["ZS_TARGET"] { found=1 } END { exit found ? 0 : 1 }'; then
         return 0
     fi
     [[ -f "$ZS_EXITED_FILE" ]] && grep -Fxq -- "$s" "$ZS_EXITED_FILE"
 }
 
-_focus_session_window() {
-    local s="${1:-}" win_id
+_find_session_window_id() {
+    local s="${1:-}"
     [[ -n "$s" ]] || return 1
     command -v wmctrl >/dev/null 2>&1 || return 1
 
-    win_id=$(
-        wmctrl -lx 2>/dev/null | awk -v name="$s" '
-            $3 ~ /ghostty/ {
-                title = ""
-                for (i = 5; i <= NF; i++) {
-                    title = title (i == 5 ? "" : " ") $i
-                }
-                if (title == "zs-" name || title == "zs:" name || title == name || index(title, name " |") == 1) {
-                    print $1
-                    exit
-                }
+    wmctrl -lx 2>/dev/null | ZS_TARGET="$s" awk '
+        BEGIN { name = ENVIRON["ZS_TARGET"] }
+        $3 ~ /ghostty/ {
+            title = ""
+            for (i = 5; i <= NF; i++) {
+                title = title (i == 5 ? "" : " ") $i
             }
-        '
-    )
+            if (title == "zs-" name || title == "zs:" name || title == name || index(title, name " |") == 1) {
+                print $1
+                exit
+            }
+        }
+    '
+}
+
+_focus_session_window() {
+    local win_id
+    win_id=$(_find_session_window_id "${1:-}") || return 1
     [[ -n "$win_id" ]] || return 1
     wmctrl -ia "$win_id" >/dev/null 2>&1
 }
 
-_valid_session_name() {
-    local s="${1:-}"
-    [[ -n "$s" && "$s" != .* && "$s" != */* && "$s" != *" "* && "$s" != *".."* ]]
+_rename_session_window() {
+    local old="${1:-}" new="${2:-}" win_id
+    win_id=$(_find_session_window_id "$old") || return 0
+    [[ -n "$win_id" ]] || return 0
+    wmctrl -i -r "$win_id" -T "zs-$new" >/dev/null 2>&1 || true
 }
 
 _next_session_name() {
@@ -146,43 +187,54 @@ _open_session() {
     local s="${1:-}"
     [[ -n "$s" ]] || exit 0
     _unmark_exited "$s"
-    "${ZS_GHOSTTY_ENV[@]}" setsid ghostty --title="zs-$s" -e zellij attach --create --force-run-commands "$s" 2>/dev/null &
+    "${ZS_SESSION_ENV[@]}" setsid ghostty --title="zs-$s" -e zellij attach --create --force-run-commands "$s" 2>/dev/null &
     local i=0
     while (( i++ < 20 )); do
-        _clean_zellij_ls | awk -v name="$s" '$1 == name { found=1 } END { exit found ? 0 : 1 }' && return 0
+        _session_is_active "$s" && return 0
         sleep 0.15
     done
 }
 
 _set_notice() {
-    local msg="${1:-}" ttl="${2:-3}" now
+    local msg="${1:-}" ttl="${2:-3}" now tmp
     [[ -n "$msg" ]] || return 0
     mkdir -p "$ZS_STATE_DIR"
     now=$(date +%s)
+    tmp=$(mktemp "$ZS_STATE_DIR/.notice.XXXXXX") || return 0
     {
         printf '%s\n' "$((now + ttl))"
         printf '%s\n' "$msg"
-    } > "$ZS_NOTICE_FILE"
+    } > "$tmp"
+    mv "$tmp" "$ZS_NOTICE_FILE"
 }
 
 _show_notice_if_any() {
     [[ -f "$ZS_NOTICE_FILE" ]] || return 1
-    local expires now remaining
-    IFS= read -r expires < "$ZS_NOTICE_FILE" || return 1
+    local expires msg now remaining
+    {
+        IFS= read -r expires || { rm -f "$ZS_NOTICE_FILE"; return 1; }
+        IFS= read -r msg || true
+    } < "$ZS_NOTICE_FILE"
     now=$(date +%s)
-    if [[ -z "$expires" || "$now" -ge "$expires" ]]; then
+    if [[ ! "$expires" =~ ^[0-9]+$ || "$now" -ge "$expires" ]]; then
         rm -f "$ZS_NOTICE_FILE"
         return 1
     fi
+    [[ -n "$msg" ]] || msg="$DELETE_HINT"
 
     remaining=$((expires - now))
+    (( remaining > 3 )) && remaining=3
     printf '\033[2J\033[H'
     printf '\n\n\n\n'
     printf '        +----------------------------------+\n'
-    printf '        |          cannot delete          |\n'
+    printf '        |          cannot delete           |\n'
     printf '        |                                  |\n'
-    printf '        |  d only deletes exited sessions  |\n'
-    printf '        |  press k first                   |\n'
+    printf '        |  %-32.32s|\n' "${msg%%;*}"
+    if [[ "$msg" == *";"* ]]; then
+        local sub="${msg#*;}"
+        sub="${sub# }"
+        printf '        |  %-32.32s|\n' "$sub"
+    fi
     printf '        +----------------------------------+\n'
     sleep "$remaining"
     printf '\033[2J\033[H'
@@ -192,30 +244,25 @@ _show_notice_if_any() {
 
 # ── Launch ─────────────────────────────────────────────────────────────────────
 if [[ -z "${ZS_INNER:-}" && $# -eq 0 ]]; then
-    ZS_CURRENT=$(zellij ls 2>/dev/null \
-        | sed 's/\x1b\[[0-9;]*m//g' \
-        | awk '/\(current\)/{print $1}' || true)
-
     _delete_session_completely _zs
 
-    _layout=$(mktemp /tmp/zs_layout_XXXXX.kdl)
-    trap 'rm -f "$_layout"' EXIT
-    _cmd="ZS_INNER=1 ZS_CURRENT=$(printf '%q' "$ZS_CURRENT") $(printf '%q' "$SCRIPT")"
+    _layout=$(mktemp "${TMPDIR:-/tmp}/zs_layout_XXXXXX.kdl")
+    trap 'rm -f "$_layout"; _delete_session_completely _zs' EXIT
+    _script_kdl=$(_kdl_escape "$SCRIPT")
     cat > "$_layout" <<LAYOUT
 layout {
     tab name="zs" {
         pane command="bash" close_on_exit=true {
-            args "-lc" "$_cmd"
+            args "-lc" "ZS_INNER=1 exec \"\$1\"" "--" "$_script_kdl"
             start_suspended false
         }
     }
 }
 LAYOUT
-    "${ZS_GHOSTTY_ENV[@]}" ghostty --gtk-single-instance=false \
+    "${ZS_MANAGER_ENV[@]}" ghostty --gtk-single-instance=false \
         --window-width=120 --window-height=25 \
         -e zellij --session _zs --new-session-with-layout "$_layout" \
         2>/dev/null
-    rm -f "$_layout"
     exit 0
 fi
 
@@ -235,63 +282,146 @@ if [[ "${1:-}" == "--preview" ]]; then
         printf '        +----------------------------------+\n'
         exit 0
     fi
-    zellij --session "$session" action dump-layout 2>/dev/null \
-    | python3 -c "
-import sys, re
-lines = sys.stdin.read().split('\n')
+    s=$(_name "$session_clean")
+    if [[ "$session_clean" == *"(exited)"* ]] || ! _session_is_active "$s"; then
+        printf '\n\n\n\n'
+        printf '        +----------------------------------+\n'
+        printf '        |         \033[31mexited session\033[0m           |\n'
+        printf '        |                                  |\n'
+        printf '        |     \033[1ma\033[0m resurrect this session     |\n'
+        printf '        |     \033[1md\033[0m delete this session        |\n'
+        printf '        +----------------------------------+\n'
+        exit 0
+    fi
+    _preview_py=$(cat <<'PY'
+import os
+import re
+import sys
+
+def count_braces(text):
+    opens = closes = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == '{':
+                opens += 1
+            elif ch == '}':
+                closes += 1
+    return opens, closes
+
+def format_pane(pane):
+    cmd = pane["command"]
+    name = pane["name"]
+    args = pane["args"]
+    if cmd:
+        short_cmd = os.path.basename(cmd) if cmd.startswith("/") else cmd
+        full = (short_cmd + " " + " ".join(args)) if args else (name or short_cmd)
+    elif name:
+        full = name
+    else:
+        full = "shell"
+    if len(full) > 65:
+        full = full[:62] + "..."
+    return full
+
 results = []
 current_tab = None
+tab_depth = None
 depth = 0
 skip_depth = None
-for i, line in enumerate(lines):
+pane_stack = []
+
+for line in sys.stdin:
     stripped = line.strip()
-    opens = stripped.count('{')
-    closes = stripped.count('}')
+    opens, closes = count_braces(stripped)
+    next_depth = depth + opens - closes
+
     if skip_depth is not None:
-        depth += opens - closes
-        if depth <= skip_depth: skip_depth = None
+        depth = next_depth
+        if depth <= skip_depth:
+            skip_depth = None
         continue
+
     if re.match(r'(new_tab_template|swap_\w+_layout)\b', stripped):
-        skip_depth = depth; depth += opens - closes; continue
-    if re.search(r'\bplugin\b', stripped) and 'location=' in stripped:
-        skip_depth = depth - 1; depth += opens - closes; continue
-    if re.search(r'^\s*tab\b', line) and 'name=' in line and 'max_panes' not in line:
-        m = re.search(r'name=\"([^\"]+)\"', line)
+        if next_depth > depth:
+            skip_depth = depth
+        depth = next_depth
+        continue
+
+    if current_tab is None and re.match(r'tab\b', stripped) and 'name=' in stripped and 'max_panes' not in stripped:
+        m = re.search(r'name="([^"]+)"', stripped)
         if m:
-            if current_tab is not None: results.append(current_tab)
             current_tab = [m.group(1), []]
-    elif re.search(r'\bpane\b', stripped) and 'command=' in stripped and 'split_direction' not in stripped:
-        if current_tab is not None:
-            m = re.search(r'command=\"([^\"]+)\"', stripped)
-            if m:
-                cmd = m.group(1)
-                name_m = re.search(r'name=\"([^\"]+)\"', stripped)
-                args = []
-                for j in range(i+1, min(i+5, len(lines))):
-                    ns = lines[j].strip()
-                    if ns.startswith('args '):
-                        args = re.findall(r'\"([^\"]+)\"', ns[5:]); break
-                    elif ns and not re.match(r'^[{}]', ns) and not re.match(r'^(start_suspended|focus|size|cwd|borderless|name)\b', ns): break
-                full = (cmd + ' ' + ' '.join(args)) if args else (name_m.group(1) if name_m else cmd)
-                if len(full) > 65: full = full[:62] + '...'
-                current_tab[1].append(full)
-    elif re.search(r'\bpane\b', stripped) and 'name=' in stripped and 'command=' not in stripped and 'split_direction' not in stripped:
-        if current_tab is not None:
-            m = re.search(r'name=\"([^\"]+)\"', stripped)
-            if m: current_tab[1].append(m.group(1))
-    elif re.search(r'\bpane\b', stripped) and 'command=' not in stripped and 'name=' not in stripped and 'split_direction' not in stripped:
-        if current_tab is not None and '{' not in stripped: current_tab[1].append('shell')
-    depth += opens - closes
-if current_tab is not None: results.append(current_tab)
+            tab_depth = depth
+            depth = next_depth
+            if depth <= tab_depth:
+                results.append(current_tab)
+                current_tab = None
+                tab_depth = None
+            continue
+
+    if current_tab is not None:
+        if re.match(r'pane\b', stripped):
+            if pane_stack:
+                pane_stack[-1]["is_container"] = True
+            cmd_m = re.search(r'command="([^"]+)"', stripped)
+            name_m = re.search(r'name="([^"]+)"', stripped)
+            pane = {
+                "depth": depth,
+                "command": cmd_m.group(1) if cmd_m else None,
+                "name": name_m.group(1) if name_m else None,
+                "args": [],
+                "is_plugin": bool(re.search(r'\bplugin\b', stripped) and 'location=' in stripped),
+                "is_container": 'split_direction=' in stripped,
+            }
+            if next_depth > depth:
+                pane_stack.append(pane)
+            elif not pane["is_plugin"] and not pane["is_container"]:
+                current_tab[1].append(format_pane(pane))
+        elif pane_stack:
+            if re.search(r'\bplugin\b', stripped) and 'location=' in stripped:
+                pane_stack[-1]["is_plugin"] = True
+            elif stripped.startswith('args '):
+                pane_stack[-1]["args"] = re.findall(r'"([^"]+)"', stripped[5:])
+
+    depth = next_depth
+
+    while pane_stack and depth <= pane_stack[-1]["depth"]:
+        pane = pane_stack.pop()
+        if not pane["is_plugin"] and not pane["is_container"] and current_tab is not None:
+            current_tab[1].append(format_pane(pane))
+
+    if current_tab is not None and tab_depth is not None and depth <= tab_depth:
+        results.append(current_tab)
+        current_tab = None
+        tab_depth = None
+
+if current_tab is not None:
+    results.append(current_tab)
+
 if not results:
     print('(no info)')
 else:
     for tab_name, panes in results:
-        print(f'	     \033[1;3;91m● ● ● List of content ● ● ●\033[0m	')
-        for p in panes: print(f'\033[1;3;91m●\033[0m  \033[1;96m{p}\033[0m')
-        if not panes: print('  shell')
+        print(f'      \033[1;3;91m● ● ● {tab_name} ● ● ●\033[0m')
+        for p in panes:
+            print(f'\033[1;3;91m●\033[0m  \033[1;96m{p}\033[0m')
+        if not panes:
+            print('  shell')
         print()
-" 2>/dev/null || echo "(preview unavailable)"
+PY
+)
+    zellij --session "$s" action dump-layout 2>/dev/null | python3 -c "$_preview_py" 2>/dev/null || echo "(preview unavailable)"
     exit 0
 fi
 
@@ -300,10 +430,10 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
     _ls_cache=$(_clean_zellij_ls)
 
     printf '%s\n' "$_ls_cache" | awk '
-            /^_zs[[:space:]]/ || $1 == "_zs" { next }
-            /EXITED/ { printf "\033[31m%s\033[0m  (exited)\n", $1; next }
-            NF { print $1 }
-        '
+        /^_zs[[:space:]]/ || $1 == "_zs" { next }
+        NF && substr($0, length($1) + 1) ~ /\(EXITED/ { printf "\033[31m%s\033[0m  (exited)\n", $1; next }
+        NF { print $1 }
+    '
     if [[ -f "$ZS_EXITED_FILE" ]]; then
         active_names=$(printf '%s\n' "$_ls_cache" | awk 'NF { print $1 }' | sort -u)
         while IFS= read -r s; do
@@ -320,15 +450,14 @@ fi
 # ── Actions ────────────────────────────────────────────────────────────────────
 if [[ "${1:-}" =~ ^--(kill|delete|force)$ ]]; then
     mode="${1#--}"; shift
-    header_after_delete="$HEADER"
     for raw in "$@"; do
         s=$(_name "$raw")
         [[ -z "$s" || "$s" == "$ZS_NEW_SESSION_LABEL" ]] && continue
         case "$mode" in
-            kill)   zellij kill-session "$s" 2>/dev/null
-                    _mark_exited "$s" ;;
+            kill)   if zellij kill-session "$s" 2>/dev/null; then
+                        _mark_exited "$s"
+                    fi ;;
             delete) if _session_is_active "$s"; then
-                        header_after_delete="$DELETE_HINT"
                         _set_notice "$DELETE_HINT" 3
                         continue
                     fi
@@ -343,7 +472,6 @@ if [[ "${1:-}" =~ ^--(kill|delete|force)$ ]]; then
                     _unmark_exited "$s" ;;
         esac
     done
-    [[ "$mode" == "delete" ]] && printf '%s\n' "$header_after_delete"
     exit 0
 fi
 
@@ -352,13 +480,13 @@ if [[ "${1:-}" == "--attach" ]]; then
     [[ -z "$s" ]] && exit 0
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
         s=$(_next_session_name)
+        _open_session "$s"
+        exit 0
     fi
-    if _focus_session_window "$s"; then
-        printf '%s\n' "$HEADER"
+    if _session_is_active "$s" && _focus_session_window "$s"; then
         exit 0
     fi
     _open_session "$s"
-    printf '%s\n' "$HEADER"
     exit 0
 fi
 
@@ -377,7 +505,7 @@ if [[ "${1:-}" == "--rename" ]]; then
         )
         [[ -z "$newname" ]] && exit 0
         if ! _valid_session_name "$newname"; then
-            printf 'Invalid session name. Use a simple name without spaces or slashes.\n'
+            printf 'Invalid session name. Use a simple name without spaces, slashes, or leading dash.\n'
             printf 'press enter to continue... '
             read -r _
             exit 0
@@ -391,10 +519,16 @@ if [[ "${1:-}" == "--rename" ]]; then
         _open_session "$newname"
         exit 0
     fi
-    read -e -i "$s" -p "rename > " newname
+    if ! _session_is_active "$s"; then
+        printf "Cannot rename exited session '%s'. Resurrect it first.\n" "$s"
+        printf 'press enter to continue... '
+        read -r _
+        exit 0
+    fi
+    read -r -e -i "$s" -p "rename > " newname || exit 0
     [[ -z "$newname" || "$newname" == "$s" ]] && exit 0
     if ! _valid_session_name "$newname"; then
-        printf 'Invalid session name. Use a simple name without spaces or slashes.\n'
+        printf 'Invalid session name. Use a simple name without spaces, slashes, or leading dash.\n'
         printf 'press enter to continue... '
         read -r _
         exit 0
@@ -405,19 +539,45 @@ if [[ "${1:-}" == "--rename" ]]; then
         read -r _
         exit 0
     fi
-    zellij --session "$s" action rename-session "$newname" 2>/dev/null
+    if zellij --session "$s" action rename-session "$newname" 2>/dev/null; then
+        _rename_session_window "$s" "$newname"
+    else
+        printf "Failed to rename session '%s'.\n" "$s"
+        printf 'press enter to continue... '
+        read -r _
+    fi
     exit 0
+fi
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+Usage: zs
+
+Opens the Zellij session manager UI in a dedicated Ghostty window.
+
+Keys inside zs:
+  a        attach / resurrect selected session
+  k        kill selected session(s); keep as exited
+  d        delete selected exited session(s)
+  f        force-delete selected session(s) and stale state
+  r        rename selected session (or name a new session)
+  /        search mode (Esc to return to action mode on match)
+  Enter    toggle multi-select
+  Ctrl-A   select all
+  Ctrl-C   close zs
+EOF
+    exit 0
+fi
+
+if [[ $# -gt 0 ]]; then
+    printf 'zs: unknown option: %s\n' "$1" >&2
+    exit 2
 fi
 
 # ── Main ───────────────────────────────────────────────────────────────────────
-trap 'stty sane 2>/dev/null; tput cnorm 2>/dev/null; exit 0' INT TERM
+trap 'stty sane 2>/dev/null; tput cnorm 2>/dev/null; exit 0' INT TERM HUP
 
 sessions=$("$SCRIPT" --list-sessions)
-
-if [[ -z "$sessions" ]]; then
-    echo "No zellij sessions found."
-    exit 0
-fi
 
 clear
 printf '%s\n' "$sessions" | fzf --multi \
@@ -428,16 +588,16 @@ printf '%s\n' "$sessions" | fzf --multi \
     --border \
     --prompt="zellij > " \
     --header="$HEADER" \
-    --preview="timeout 4 \"$SCRIPT\" --preview {} 2>/dev/null || echo '(preview timeout)'" \
+    --preview="timeout 6 \"$SCRIPT\" --preview {} 2>/dev/null || echo '(preview timeout)'" \
     --preview-window="right:50%:wrap" \
     --bind="ctrl-c:abort" \
     --bind="return:toggle" \
     --bind="ctrl-a:select-all" \
-    --bind="esc:disable-search+clear-query+rebind(a,k,d,f,r)" \
-    --bind="/:enable-search+unbind(a,k,d,f,r)" \
+    --bind="esc:track+disable-search+clear-query+rebind(a,k,d,f,r,/)+change-prompt(zellij > )" \
+    --bind="/:enable-search+unbind(a,k,d,f,r,/)+change-prompt(search > )" \
     --bind="k:execute-silent(\"$SCRIPT\" --kill {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all" \
     --bind="a:execute-silent(\"$SCRIPT\" --attach {})+reload(\"$SCRIPT\" --list-sessions)" \
-    --bind="d:execute-silent(\"$SCRIPT\" --delete {})+reload(\"$SCRIPT\" --list-sessions)+refresh-preview+deselect-all" \
+    --bind="d:execute-silent(\"$SCRIPT\" --delete {+})+reload(\"$SCRIPT\" --list-sessions)+refresh-preview+deselect-all" \
     --bind="f:execute-silent(\"$SCRIPT\" --force {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all" \
     --bind="r:execute(\"$SCRIPT\" --rename {})+reload(\"$SCRIPT\" --list-sessions)" \
     > /dev/null

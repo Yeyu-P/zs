@@ -12,11 +12,15 @@ _ghostty_auto_zellij() {
 
     local session_name="${ZELLIJ_SESSION_NAME:-}"
     if [[ -z "$session_name" ]]; then
-        local names=(alpha beta gamma delta epsilon zeta eta theta iota kappa)
-        local existing
+        local names=(alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega)
+        local exited_file="${XDG_CACHE_HOME:-$HOME/.cache}/zs/exited-sessions"
+        local existing candidate
         existing="$(zellij list-sessions --no-formatting 2>/dev/null)"
+        if [[ -f "$exited_file" ]]; then
+            existing+=$'\n'"$(command cat "$exited_file" 2>/dev/null)"
+        fi
         for candidate in "${names[@]}"; do
-            if ! grep -qE "^${candidate}( |$|\\[)" <<< "$existing"; then
+            if ! command grep -qE "^${candidate}( |$|\\[)" <<< "$existing"; then
                 session_name="$candidate"
                 break
             fi
@@ -25,7 +29,7 @@ _ghostty_auto_zellij() {
             local n=2
             while [[ -z "$session_name" ]]; do
                 for candidate in "${names[@]}"; do
-                    if ! grep -qE "^${candidate}-${n}( |$|\\[)" <<< "$existing"; then
+                    if ! command grep -qE "^${candidate}-${n}( |$|\\[)" <<< "$existing"; then
                         session_name="${candidate}-${n}"
                         break 2
                     fi

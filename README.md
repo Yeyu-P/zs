@@ -2,21 +2,37 @@
 
 `zs` is a small `fzf` UI for managing Zellij sessions from Ghostty.
 
-It opens a dedicated `_zs` manager session, lists active and killed sessions,
-and lets you attach, resurrect, kill, delete, force-delete, and rename sessions
-with single-key actions.
+It opens a dedicated `_zs` manager window, lists active and killed sessions with live layout previews, and lets you attach, focus, resurrect, kill, delete, force-delete, and rename sessions with single-key actions.
+
+![zs session manager UI](assets/zs-ui.png)
 
 ## Features
 
-- `a`: attach to a running session or resurrect an exited one
-- `k`: kill a session and keep it visible in `zs` as `(exited)`
-- `d`: delete an exited session and remove it from the list
-- `f`: force-delete a session, including stale Zellij server/cache state
-- `r`: rename a session
-- `/`: search mode
-- `*new session*`: create a new Ghostty + Zellij session from the bottom row
-- `_zs` is hidden from the session list
+- `a`: focus an existing Ghostty window, attach to a running session, or resurrect an exited one
+- `k`: kill selected session(s) and keep them visible in `zs` as `(exited)`
+- `d`: delete selected exited session(s) and remove them from the list
+- `f`: force-delete selected session(s), including stale Zellij server, socket, and cache state
+- `r`: rename an active session (syncing its Ghostty window title) or name a new session
+- `/`: search mode (`Esc` returns to action mode with the matched session highlighted)
+- `✚ Add New Session`: create a new Ghostty + Zellij session from the bottom row
+- `_zs` is hidden from the session list and cleaned up automatically on exit
 - optional Ghostty auto-Zellij shell integration
+
+## Workflow
+
+```mermaid
+flowchart LR
+    New["✚ Add New Session"] -->|"a (auto) / r (custom)"| Active["Active Session"]
+    Active -->|"a"| Focus["Focus / Open Ghostty Window"]
+    Active -->|"r"| Rename["Rename Session & Window"]
+    Active -->|"k"| Exited["Exited Session (red)"]
+    Exited -->|"a (resurrect)"| Active
+    Exited -->|"d"| Removed["Deleted"]
+    Active -->|"f (force)"| Removed
+    Exited -->|"f (force)"| Removed
+```
+
+![zs exited and new session previews](assets/zs-states.png)
 
 ## Requirements
 
@@ -26,12 +42,13 @@ with single-key actions.
 - `ghostty`
 - `fzf`
 - `python3`
-- standard tools: `timeout`, `setsid`, `realpath`, `awk`, `sed`, `grep`
+- optional: `wmctrl` (X11 window focus and title sync)
+- standard tools: `timeout`, `setsid`, `realpath`, `awk`, `sed`, `grep`, `pgrep`
 
 ## Install
 
 ```bash
-git clone https://github.com/YOUR_USER/zs.git
+git clone https://github.com/Yeyu-P/zs.git
 cd zs
 ./install.sh --with-zshrc
 ```
@@ -51,26 +68,29 @@ source ~/.zshrc
 
 ## Usage
 
-Inside any Zellij session:
+Inside any terminal or via a global desktop shortcut:
 
 ```bash
 zs
 ```
 
-Keys:
+### Keys
 
-```text
-a  attach/resurrect selected session
-k  kill selected session; keep it as exited
-d  delete selected exited session
-f  force-delete selected session and stale state
-r  rename selected session
-/  search
-```
+| Key | Action |
+| --- | --- |
+| `a` | Attach, focus window, or resurrect selected session |
+| `k` | Kill selected session(s) and keep as `(exited)` |
+| `d` | Delete selected exited session(s) |
+| `f` | Force-delete selected session(s) and stale server/socket/cache state |
+| `r` | Rename selected active session (or name a new session) |
+| `/` | Enter search mode (`Esc` exits search on the highlighted match) |
+| `Enter` | Toggle multi-select |
+| `Ctrl-A` | Select all |
+| `Ctrl-C` | Close `zs` |
 
-The bottom `*new session*` row opens a new Ghostty window. Press `a` to use the
-next available default name, such as `alpha`, `beta`, or `gamma`; press `r` to
-name it first.
+The bottom `✚ Add New Session` row opens a new Ghostty window. Press `a` to use
+the next available default name (`alpha`, `beta`, `gamma`, ..., `omega`, then `alpha-2`, ...);
+press `r` to name it first.
 
 ## Uninstall
 
@@ -78,11 +98,11 @@ name it first.
 ./install.sh --uninstall
 ```
 
-This removes `~/.local/bin/zs` and the managed zshrc block if it was installed.
+This removes `~/.local/bin/zs` and the managed `~/.zshrc` block if it was installed.
 
 ## Prior Art
 
 Zellij ships a built-in session manager, and there are other fzf-based Zellij
 session helpers such as `ze-cli`, `zesh`, and shell snippets. This project is
-focused on your Ghostty + Zellij workflow with a dedicated `_zs` manager window
-and explicit kill/delete semantics.
+focused on a Ghostty + Zellij workflow with a dedicated `_zs` manager window,
+live tab/command previews, and explicit kill/delete semantics.

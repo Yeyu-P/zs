@@ -27,6 +27,12 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+if [[ "$install_zshrc" == 1 && "$uninstall" == 1 ]]; then
+    echo "cannot combine --with-zshrc and --uninstall" >&2
+    usage >&2
+    exit 2
+fi
+
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 bin_dir="$prefix/bin"
 target="$bin_dir/zs"
@@ -36,12 +42,22 @@ end="# <<< zs ghostty auto-zellij <<<"
 
 remove_zshrc_block() {
     [[ -f "$zshrc" ]] || return 0
+    local tmp
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' RETURN
     awk -v begin="$begin" -v end="$end" '
-        $0 == begin { skip = 1; next }
+        $0 == begin {
+            if (n > 0 && lines[n] == "") n--
+            skip = 1
+            next
+        }
         $0 == end { skip = 0; next }
-        !skip { print }
-    ' "$zshrc" > "$zshrc.tmp"
-    mv "$zshrc.tmp" "$zshrc"
+        !skip { lines[++n] = $0 }
+        END {
+            for (i = 1; i <= n; i++) print lines[i]
+        }
+    ' "$zshrc" > "$tmp"
+    cat "$tmp" > "$zshrc"
 }
 
 if [[ "$uninstall" == 1 ]]; then
@@ -65,8 +81,14 @@ if [[ "$install_zshrc" == 1 ]]; then
     touch "$zshrc"
     remove_zshrc_block
     {
-        printf '\n%s\n' "$begin"
-        sed -n '1,$p' "$repo_dir/shell/zshrc.zsh"
+        if [[ -s "$zshrc" ]]; then
+            printf '\n'
+        fi
+        printf '%s\n' "$begin"
+        cat "$repo_dir/shell/zshrc.zsh"
+        if [[ "$(tail -c 1 "$repo_dir/shell/zshrc.zsh" 2>/dev/null | wc -l)" -eq 0 ]]; then
+            printf '\n'
+        fi
         printf '%s\n' "$end"
     } >> "$zshrc"
 fi
