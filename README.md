@@ -16,6 +16,7 @@ It opens a dedicated `_zs` manager window, lists active and killed sessions with
 - `/`: search mode (`Esc` returns to action mode with the matched session highlighted)
 - `✚ Add New Session`: create a new Ghostty + Zellij session from the bottom row
 - `_zs` is hidden from the session list and cleaned up automatically on exit
+- SSH / headless terminal mode: automatically runs in-place without Ghostty when over SSH, without a graphical display, or with `zs --tty`
 - optional Ghostty auto-Zellij shell integration
 
 ## Workflow
@@ -39,9 +40,9 @@ flowchart LR
 - `bash`
 - `zsh` for the optional shell integration
 - `zellij`
-- `ghostty`
 - `fzf`
 - `python3`
+- optional: `ghostty` (desktop popup window mode; omitted automatically over SSH / headless)
 - optional: `wmctrl` (X11 window focus and title sync)
 - standard tools: `timeout`, `setsid`, `realpath`, `awk`, `sed`, `grep`, `pgrep`
 
@@ -68,11 +69,19 @@ source ~/.zshrc
 
 ## Usage
 
-Inside any terminal or via a global desktop shortcut:
+Inside any terminal, over SSH, or via a global desktop shortcut:
 
 ```bash
 zs
 ```
+
+To force in-place terminal mode even on a local desktop with Ghostty:
+
+```bash
+zs --tty
+```
+
+In SSH / `--tty` mode, `zs` runs directly in your current terminal (restoring your screen on `Ctrl-C`), and pressing `a` attaches/resurrects in place—or switches sessions with `zellij action switch-session` if you are already inside Zellij.
 
 ### Keys
 

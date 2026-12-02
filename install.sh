@@ -67,12 +67,16 @@ if [[ "$uninstall" == 1 ]]; then
     exit 0
 fi
 
-for dep in zellij ghostty fzf python3 timeout setsid realpath; do
+for dep in zellij fzf python3 timeout setsid realpath; do
     if ! command -v "$dep" >/dev/null 2>&1; then
         echo "missing dependency: $dep" >&2
         exit 1
     fi
 done
+
+if ! command -v ghostty >/dev/null 2>&1; then
+    echo "warning: ghostty not found; zs will run in terminal (--tty) mode" >&2
+fi
 
 mkdir -p "$bin_dir"
 install -m 0755 "$repo_dir/bin/zs" "$target"

@@ -156,10 +156,36 @@ _focus_session_window() {
 }
 
 _rename_session_window() {
+    [[ "${ZS_TTY:-0}" == "1" ]] && return 0
     local old="${1:-}" new="${2:-}" win_id
     win_id=$(_find_session_window_id "$old") || return 0
     [[ -n "$win_id" ]] || return 0
     wmctrl -i -r "$win_id" -T "zs-$new" >/dev/null 2>&1 || true
+}
+
+_use_tty_mode() {
+    [[ "${ZS_TTY:-0}" == "1" ]] && return 0
+    [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_TTY:-}" || -n "${SSH_CLIENT:-}" ]] && return 0
+    [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]] && return 0
+    command -v ghostty >/dev/null 2>&1 || return 0
+    return 1
+}
+
+_attach_in_tty() {
+    local s="${1:-}"
+    [[ -n "$s" ]] || return 0
+    _unmark_exited "$s"
+    if [[ -n "${ZELLIJ:-}" ]]; then
+        if [[ "$s" == "${ZELLIJ_SESSION_NAME:-}" ]]; then
+            return 0
+        fi
+        if ! zellij action switch-session "$s" 2>/dev/null; then
+            printf "Could not switch to '%s' from inside Zellij. Detach first, then run:\n  zellij attach --create --force-run-commands %s\n" "$s" "$s" >&2
+            return 1
+        fi
+        return 0
+    fi
+    exec zellij attach --create --force-run-commands "$s"
 }
 
 _next_session_name() {
@@ -187,6 +213,20 @@ _open_session() {
     local s="${1:-}"
     [[ -n "$s" ]] || exit 0
     _unmark_exited "$s"
+    if [[ "${ZS_TTY:-0}" == "1" ]]; then
+        if [[ -n "${ZELLIJ:-}" ]]; then
+            if [[ "$s" != "${ZELLIJ_SESSION_NAME:-}" ]]; then
+                if ! zellij action switch-session "$s" 2>/dev/null; then
+                    printf "Could not switch to '%s' from inside Zellij.\n" "$s"
+                    printf 'press enter to continue... '
+                    read -r _
+                fi
+            fi
+        else
+            zellij attach --create --force-run-commands "$s"
+        fi
+        return 0
+    fi
     "${ZS_SESSION_ENV[@]}" setsid ghostty --title="zs-$s" -e zellij attach --create --force-run-commands "$s" 2>/dev/null &
     local i=0
     while (( i++ < 20 )); do
@@ -243,13 +283,23 @@ _show_notice_if_any() {
 }
 
 # ── Launch ─────────────────────────────────────────────────────────────────────
-if [[ -z "${ZS_INNER:-}" && $# -eq 0 ]]; then
-    _delete_session_completely _zs
+if [[ "${1:-}" == "-t" || "${1:-}" == "--tty" || "${1:-}" == "--in-place" ]]; then
+    export ZS_TTY=1
+    export ZS_INNER=1
+    shift
+fi
 
-    _layout=$(mktemp "${TMPDIR:-/tmp}/zs_layout_XXXXXX.kdl")
-    trap 'rm -f "$_layout"; _delete_session_completely _zs' EXIT
-    _script_kdl=$(_kdl_escape "$SCRIPT")
-    cat > "$_layout" <<LAYOUT
+if [[ -z "${ZS_INNER:-}" && $# -eq 0 ]]; then
+    if _use_tty_mode; then
+        export ZS_TTY=1
+        export ZS_INNER=1
+    else
+        _delete_session_completely _zs
+
+        _layout=$(mktemp "${TMPDIR:-/tmp}/zs_layout_XXXXXX.kdl")
+        trap 'rm -f "$_layout"; _delete_session_completely _zs' EXIT
+        _script_kdl=$(_kdl_escape "$SCRIPT")
+        cat > "$_layout" <<LAYOUT
 layout {
     tab name="zs" {
         pane command="bash" close_on_exit=true {
@@ -259,11 +309,12 @@ layout {
     }
 }
 LAYOUT
-    "${ZS_MANAGER_ENV[@]}" ghostty --gtk-single-instance=false \
-        --window-width=120 --window-height=25 \
-        -e zellij --session _zs --new-session-with-layout "$_layout" \
-        2>/dev/null
-    exit 0
+        "${ZS_MANAGER_ENV[@]}" ghostty --gtk-single-instance=false \
+            --window-width=120 --window-height=25 \
+            -e zellij --session _zs --new-session-with-layout "$_layout" \
+            2>/dev/null
+        exit 0
+    fi
 fi
 
 # ── Preview ────────────────────────────────────────────────────────────────────
@@ -480,7 +531,17 @@ if [[ "${1:-}" == "--attach" ]]; then
     [[ -z "$s" ]] && exit 0
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
         s=$(_next_session_name)
+        if [[ "${ZS_TTY:-0}" == "1" ]]; then
+            _unmark_exited "$s"
+            [[ -n "${ZS_TARGET_FILE:-}" ]] && printf '%s\n' "$s" > "$ZS_TARGET_FILE"
+            exit 0
+        fi
         _open_session "$s"
+        exit 0
+    fi
+    if [[ "${ZS_TTY:-0}" == "1" ]]; then
+        _unmark_exited "$s"
+        [[ -n "${ZS_TARGET_FILE:-}" ]] && printf '%s\n' "$s" > "$ZS_TARGET_FILE"
         exit 0
     fi
     if _session_is_active "$s" && _focus_session_window "$s"; then
@@ -551,9 +612,15 @@ fi
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     cat <<'EOF'
-Usage: zs
+Usage: zs [-t | --tty | --in-place]
 
-Opens the Zellij session manager UI in a dedicated Ghostty window.
+Opens the Zellij session manager UI in a dedicated Ghostty window, or directly
+in the current terminal when running over SSH, without a graphical display, or
+with --tty.
+
+Options:
+  -t, --tty, --in-place   Run in the current terminal without Ghostty
+  -h, --help              Show this help
 
 Keys inside zs:
   a        attach / resurrect selected session
@@ -575,33 +642,60 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # ── Main ───────────────────────────────────────────────────────────────────────
-trap 'stty sane 2>/dev/null; tput cnorm 2>/dev/null; exit 0' INT TERM HUP
+if [[ "${ZS_TTY:-0}" == "1" ]]; then
+    export ZS_TARGET_FILE
+    ZS_TARGET_FILE=$(mktemp "${TMPDIR:-/tmp}/zs_target_XXXXXX")
+fi
+trap 'rm -f "${ZS_TARGET_FILE:-}"; stty sane 2>/dev/null; tput cnorm 2>/dev/null; exit 0' INT TERM HUP
 
 sessions=$("$SCRIPT" --list-sessions)
 
-clear
-printf '%s\n' "$sessions" | fzf --multi \
-    --ansi \
-    --disabled \
-    --height=100% \
-    --layout=reverse \
-    --border \
-    --prompt="zellij > " \
-    --header="$HEADER" \
-    --preview="timeout 6 \"$SCRIPT\" --preview {} 2>/dev/null || echo '(preview timeout)'" \
-    --preview-window="right:50%:wrap" \
-    --bind="ctrl-c:abort" \
-    --bind="return:toggle" \
-    --bind="ctrl-a:select-all" \
-    --bind="esc:track+disable-search+clear-query+rebind(a,k,d,f,r,/)+change-prompt(zellij > )" \
-    --bind="/:enable-search+unbind(a,k,d,f,r,/)+change-prompt(search > )" \
-    --bind="k:execute-silent(\"$SCRIPT\" --kill {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all" \
-    --bind="a:execute-silent(\"$SCRIPT\" --attach {})+reload(\"$SCRIPT\" --list-sessions)" \
-    --bind="d:execute-silent(\"$SCRIPT\" --delete {+})+reload(\"$SCRIPT\" --list-sessions)+refresh-preview+deselect-all" \
-    --bind="f:execute-silent(\"$SCRIPT\" --force {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all" \
-    --bind="r:execute(\"$SCRIPT\" --rename {})+reload(\"$SCRIPT\" --list-sessions)" \
-    > /dev/null
+fzf_args=(
+    --multi
+    --ansi
+    --disabled
+    --layout=reverse
+    --border
+    --prompt="zellij > "
+    --header="$HEADER"
+    --preview="timeout 6 \"$SCRIPT\" --preview {} 2>/dev/null || echo '(preview timeout)'"
+    --preview-window="right:50%:wrap"
+    --bind="ctrl-c:abort"
+    --bind="return:toggle"
+    --bind="ctrl-a:select-all"
+    --bind="esc:track+disable-search+clear-query+rebind(a,k,d,f,r,/)+change-prompt(zellij > )"
+    --bind="/:enable-search+unbind(a,k,d,f,r,/)+change-prompt(search > )"
+    --bind="k:execute-silent(\"$SCRIPT\" --kill {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all"
+    --bind="d:execute-silent(\"$SCRIPT\" --delete {+})+reload(\"$SCRIPT\" --list-sessions)+refresh-preview+deselect-all"
+    --bind="f:execute-silent(\"$SCRIPT\" --force {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all"
+    --bind="r:execute(\"$SCRIPT\" --rename {})+reload(\"$SCRIPT\" --list-sessions)"
+)
+
+if [[ "${ZS_TTY:-0}" == "1" ]]; then
+    fzf_args+=(--bind="a:execute-silent(\"$SCRIPT\" --attach {})+abort")
+else
+    clear
+    fzf_args+=(
+        --height=100%
+        --bind="a:execute-silent(\"$SCRIPT\" --attach {})+reload(\"$SCRIPT\" --list-sessions)"
+    )
+fi
+
+printf '%s\n' "$sessions" | fzf "${fzf_args[@]}" > /dev/null
 
 stty sane 2>/dev/null
 tput cnorm 2>/dev/null
+
+if [[ "${ZS_TTY:-0}" == "1" ]]; then
+    target=""
+    if [[ -n "${ZS_TARGET_FILE:-}" && -f "$ZS_TARGET_FILE" ]]; then
+        IFS= read -r target < "$ZS_TARGET_FILE" || true
+        rm -f "$ZS_TARGET_FILE"
+    fi
+    if [[ -n "$target" ]]; then
+        _attach_in_tty "$target"
+    fi
+    exit 0
+fi
+
 zellij kill-session _zs &>/dev/null
