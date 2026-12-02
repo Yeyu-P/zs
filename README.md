@@ -4,7 +4,7 @@
 
 It opens a dedicated `_zs` manager window, lists active and killed sessions with live layout previews, and lets you attach, focus, resurrect, kill, delete, force-delete, and rename sessions with single-key actions.
 
-![zs session manager UI](assets/zs-ui.jpg)
+![zs session manager UI](assets/zs-ui.png)
 
 ## Features
 
