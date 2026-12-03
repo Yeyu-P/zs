@@ -15,7 +15,7 @@ DELETE_HINT='d only deletes exited sessions; press k first'
 
 _safe_session_arg() {
     local s="${1:-}"
-    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* && "$s" != *$'\t'* && "$s" != *$'\n'* && "$s" != *$'\r'* ]]
+    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* && "$s" != *$'\n'* && "$s" != *$'\r'* ]]
 }
 
 _valid_session_name() {
@@ -34,8 +34,8 @@ _name() {
     local raw="${1:-}" clean
     if [[ "${ZS_TOKEN_MODE:-0}" == "1" ]]; then
         case "$raw" in
-            N:*) printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0 ;;
-            A:*|E:*) printf '%s' "${raw#?:}"; return 0 ;;
+            N:)      printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0 ;;
+            A:*|E:*) printf '%s' "${raw#?:}" | base64 -d 2>/dev/null; return 0 ;;
         esac
     fi
     clean=$(printf '%s' "$raw" | sed 's/\x1b\[[0-9;]*m//g')
@@ -493,9 +493,9 @@ if [[ "${1:-}" == "--preview" ]]; then
     }
     if [[ "$ZS_TOKEN_MODE" == "1" ]]; then
         case "$session" in
-            N:*) _print_new_preview; exit 0 ;;
+            N:)  _print_new_preview; exit 0 ;;
             E:*) _print_exited_preview; exit 0 ;;
-            A:*) s="${session#A:}" ;;
+            A:*) s=$(printf '%s' "${session#A:}" | base64 -d 2>/dev/null || true) ;;
             *)   s="$session" ;;
         esac
     else
@@ -652,83 +652,98 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
     _fzf_list=0
     [[ "${2:-}" == "--fzf" ]] && _fzf_list=1
     _ls_cache=$(_clean_zellij_ls)
+    _list_py=$(cat <<'PY'
+import base64
+import os
+import re
+import sys
+import tempfile
 
-    printf '%s\n' "$_ls_cache" | ZS_FZF_LIST="$_fzf_list" awk '
-        BEGIN { fzf = ENVIRON["ZS_FZF_LIST"] == "1" }
-        {
-            line = $0
-            sub(/[[:space:]]+$/, "", line)
-            if (line == "") next
-            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
-                name = substr(line, 1, RSTART - 1)
-                rest = substr(line, RSTART)
-            } else {
-                name = line
-                rest = ""
-            }
-            if (name == "" || name == "_zs") next
-            if (rest ~ /\(EXITED/) {
-                if (fzf) {
-                    printf "E:%s\t\033[31m%s\033[0m  (exited)\n", name, name
-                } else {
-                    printf "\033[31m%s\033[0m  (exited)\n", name
-                }
-            } else {
-                if (fzf) {
-                    printf "A:%s\t%s\n", name, name
-                } else {
-                    print name
-                }
-            }
-        }
-    '
-    if [[ -f "$ZS_EXITED_FILE" ]]; then
-        all_ls_names=$(printf '%s\n' "$_ls_cache" | awk '
-            {
-                line = $0
-                sub(/[[:space:]]+$/, "", line)
-                if (line == "") next
-                if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
-                    name = substr(line, 1, RSTART - 1)
-                } else {
-                    name = line
-                }
-                if (name != "") print name
-            }
-        ' | sort -u)
-        active_ls_names=$(printf '%s\n' "$_ls_cache" | awk '
-            {
-                line = $0
-                sub(/[[:space:]]+$/, "", line)
-                if (line == "") next
-                if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
-                    name = substr(line, 1, RSTART - 1)
-                    rest = substr(line, RSTART)
-                } else {
-                    name = line
-                    rest = ""
-                }
-                if (name != "" && rest !~ /\(EXITED/) print name
-            }
-        ' | sort -u)
-        while IFS= read -r s; do
-            [[ -z "$s" || "$s" == "_zs" ]] && continue
-            if grep -Fxq -- "$s" <<< "$active_ls_names"; then
-                _unmark_exited "$s"
-            elif ! grep -Fxq -- "$s" <<< "$all_ls_names"; then
-                if [[ "$_fzf_list" == "1" ]]; then
-                    printf 'E:%s\t\033[31m%s\033[0m  (exited)\n' "$s" "$s"
-                else
-                    printf '\033[31m%s\033[0m  (exited)\n' "$s"
-                fi
-            fi
-        done < "$ZS_EXITED_FILE"
-    fi
-    if [[ "$_fzf_list" == "1" ]]; then
-        printf 'N:\t%s\n' "$ZS_NEW_SESSION_LABEL"
-    else
-        printf '%s\n' "$ZS_NEW_SESSION_LABEL"
-    fi
+fzf = os.environ.get("ZS_FZF_LIST") == "1"
+exited_file = os.environ.get("ZS_EXITED_FILE", "")
+new_label = os.environ.get("ZS_NEW_SESSION_LABEL", "")
+meta_re = re.compile(r" \[Created [^\[\]]+ ago\](?: \((?:current|EXITED[^)]*)\))?$")
+
+def tok(kind, name):
+    return f"{kind}:{base64.b64encode(name.encode('utf-8')).decode('ascii')}"
+
+def emit_active(name):
+    if fzf:
+        print(f"{tok('A', name)}\t{name}")
+    else:
+        print(name)
+
+def emit_exited(name):
+    if fzf:
+        print(f"{tok('E', name)}\t\033[31m{name}\033[0m  (exited)")
+    else:
+        print(f"\033[31m{name}\033[0m  (exited)")
+
+all_ls_names = set()
+active_ls_names = set()
+
+for raw in sys.stdin:
+    line = raw.rstrip("\r\n")
+    if not line.strip():
+        continue
+    trimmed = line.rstrip(" \t")
+    m = meta_re.search(trimmed)
+    if m:
+        name = trimmed[:m.start()]
+        rest = trimmed[m.start():]
+    else:
+        name = line
+        rest = ""
+    if not name:
+        continue
+    all_ls_names.add(name)
+    is_exited = "(EXITED" in rest
+    if not is_exited:
+        active_ls_names.add(name)
+    if name == "_zs":
+        continue
+    if is_exited:
+        emit_exited(name)
+    else:
+        emit_active(name)
+
+if exited_file and os.path.isfile(exited_file):
+    try:
+        with open(exited_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+            exited_lines = [ln.rstrip("\r\n") for ln in f]
+    except OSError:
+        exited_lines = []
+    kept = []
+    pruned = False
+    for s in exited_lines:
+        if not s or s == "_zs":
+            continue
+        if s in active_ls_names:
+            pruned = True
+            continue
+        kept.append(s)
+        if s not in all_ls_names:
+            emit_exited(s)
+    if pruned:
+        try:
+            parent = os.path.dirname(exited_file) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".exited.", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as out:
+                for s in kept:
+                    out.write(s + "\n")
+            os.replace(tmp, exited_file)
+        except OSError:
+            pass
+
+if fzf:
+    print(f"N:\t{new_label}")
+else:
+    print(new_label)
+PY
+)
+    printf '%s\n' "$_ls_cache" \
+        | ZS_FZF_LIST="$_fzf_list" ZS_EXITED_FILE="$ZS_EXITED_FILE" ZS_NEW_SESSION_LABEL="$ZS_NEW_SESSION_LABEL" \
+          python3 -c "$_list_py"
     exit 0
 fi
 
@@ -913,7 +928,7 @@ fzf_args=(
     --ansi
     --disabled
     --delimiter=$'\t'
-    --with-nth=2
+    --with-nth=2..
     --layout=reverse
     --border
     --prompt="zellij > "
