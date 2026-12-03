@@ -42,27 +42,38 @@ end="# <<< zs ghostty auto-zellij <<<"
 
 remove_zshrc_block() {
     [[ -f "$zshrc" ]] || return 0
-    local tmp
+    local tmp rc=0
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' RETURN
     awk -v begin="$begin" -v end="$end" '
         $0 == begin {
+            if (skip) { err = 3; exit 3 }
             if (n > 0 && lines[n] == "") n--
             skip = 1
             next
         }
-        $0 == end { skip = 0; next }
+        $0 == end {
+            if (!skip) { err = 4; exit 4 }
+            skip = 0
+            next
+        }
         !skip { lines[++n] = $0 }
         END {
+            if (err) exit err
+            if (skip) exit 3
             for (i = 1; i <= n; i++) print lines[i]
         }
-    ' "$zshrc" > "$tmp"
+    ' "$zshrc" > "$tmp" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "error: malformed zs block in $zshrc (missing or unmatched marker); refusing to modify $zshrc" >&2
+        return 1
+    fi
     cat "$tmp" > "$zshrc"
 }
 
 if [[ "$uninstall" == 1 ]]; then
-    rm -f -- "$target"
     remove_zshrc_block
+    rm -f -- "$target"
     echo "uninstalled zs"
     exit 0
 fi

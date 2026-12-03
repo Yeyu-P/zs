@@ -2,8 +2,8 @@
 # zs — Zellij session manager
 
 SCRIPT=$(realpath "$0")
-ZS_MANAGER_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID ZS_SUPPRESS_AUTO_ZELLIJ=1)
-ZS_SESSION_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_SUPPRESS_AUTO_ZELLIJ)
+ZS_MANAGER_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE ZS_SUPPRESS_AUTO_ZELLIJ=1)
+ZS_SESSION_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST -u ZS_SUPPRESS_AUTO_ZELLIJ)
 ZS_STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zs"
 ZS_EXITED_FILE="$ZS_STATE_DIR/exited-sessions"
 ZS_NOTICE_FILE="$ZS_STATE_DIR/notice"
@@ -15,12 +15,12 @@ DELETE_HINT='d only deletes exited sessions; press k first'
 
 _safe_session_arg() {
     local s="${1:-}"
-    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* && "$s" != *[[:space:]]* ]]
+    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* && "$s" != *$'\t'* && "$s" != *$'\n'* && "$s" != *$'\r'* ]]
 }
 
 _valid_session_name() {
     local s="${1:-}"
-    [[ "$s" != "_zs" ]] && _safe_session_arg "$s"
+    [[ "$s" != "_zs" && "$s" != *[[:space:]]* ]] && _safe_session_arg "$s"
 }
 
 _kdl_escape() {
@@ -34,7 +34,26 @@ _name() {
     local clean
     clean=$(printf '%s' "$1" | sed 's/\x1b\[[0-9;]*m//g')
     [[ "$clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]] && { printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0; }
-    printf '%s' "${clean%% *}"
+    clean="${clean%  (exited)}"
+    printf '%s' "$clean"
+}
+
+_zellij_socket_path() {
+    local s="${1:-}" base
+    _safe_session_arg "$s" || return 1
+    if [[ -n "${ZELLIJ_SOCKET_DIR:-}" ]]; then
+        base="${ZELLIJ_SOCKET_DIR%/}"
+        if [[ -S "$base/contract_version_1/$s" ]]; then
+            printf '%s\n' "$base/contract_version_1/$s"
+        elif [[ -S "$base/$s" ]]; then
+            printf '%s\n' "$base/$s"
+        else
+            printf '%s\n' "$base/contract_version_1/$s"
+        fi
+    else
+        base="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
+        printf '%s\n' "$base/zellij/contract_version_1/$s"
+    fi
 }
 
 _purge_session_info() {
@@ -44,15 +63,14 @@ _purge_session_info() {
 }
 
 _purge_session_socket() {
-    local s="${1:-}" runtime_dir
-    _safe_session_arg "$s" || return 0
-    runtime_dir="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
-    rm -f -- "$runtime_dir/zellij/contract_version_1/$s"
+    local s="${1:-}" sock
+    sock=$(_zellij_socket_path "$s") || return 0
+    rm -f -- "$sock"
 }
 
 _mark_exited() {
     local s="${1:-}" tmp
-    _valid_session_name "$s" || return 0
+    [[ "$s" != "_zs" ]] && _safe_session_arg "$s" || return 0
     mkdir -p "$ZS_STATE_DIR"
     tmp=$(mktemp "$ZS_STATE_DIR/.exited.XXXXXX") || return 0
     { grep -Fxv -- "$s" "$ZS_EXITED_FILE" 2>/dev/null || true; printf '%s\n' "$s"; } > "$tmp"
@@ -100,10 +118,8 @@ _kill_pid_gracefully() {
 }
 
 _delete_session_completely() {
-    local s="${1:-}" runtime_dir sock server_pid=""
-    _safe_session_arg "$s" || return 0
-    runtime_dir="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
-    sock="$runtime_dir/zellij/contract_version_1/$s"
+    local s="${1:-}" sock server_pid=""
+    sock=$(_zellij_socket_path "$s") || return 0
     if [[ -S "$sock" ]]; then
         server_pid=$(_socket_server_pid "$sock" || true)
     fi
@@ -120,14 +136,44 @@ _clean_zellij_ls() {
 }
 
 _current_session_name() {
-    _clean_zellij_ls | awk '/\(current\)/{print $1; exit}'
+    _clean_zellij_ls | awk '
+        {
+            line = $0
+            sub(/[[:space:]]+$/, "", line)
+            idx = index(line, " [Created ")
+            if (idx > 0) {
+                name = substr(line, 1, idx - 1)
+                rest = substr(line, idx)
+            } else {
+                name = line
+                rest = ""
+            }
+            if (name != "" && rest ~ /\(current\)/) {
+                print name
+                exit
+            }
+        }
+    '
 }
 
 _session_is_active() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
     _clean_zellij_ls | ZS_TARGET="$s" awk '
-        $1 == ENVIRON["ZS_TARGET"] && substr($0, length($1) + 1) !~ /\(EXITED/ { found=1 }
+        BEGIN { target = ENVIRON["ZS_TARGET"] }
+        {
+            line = $0
+            sub(/[[:space:]]+$/, "", line)
+            idx = index(line, " [Created ")
+            if (idx > 0) {
+                name = substr(line, 1, idx - 1)
+                rest = substr(line, idx)
+            } else {
+                name = line
+                rest = ""
+            }
+            if (name == target && rest !~ /\(EXITED/) { found = 1 }
+        }
         END { exit found ? 0 : 1 }
     '
 }
@@ -135,7 +181,17 @@ _session_is_active() {
 _session_name_exists() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
-    if _clean_zellij_ls | ZS_TARGET="$s" awk '$1 == ENVIRON["ZS_TARGET"] { found=1 } END { exit found ? 0 : 1 }'; then
+    if _clean_zellij_ls | ZS_TARGET="$s" awk '
+        BEGIN { target = ENVIRON["ZS_TARGET"] }
+        {
+            line = $0
+            sub(/[[:space:]]+$/, "", line)
+            idx = index(line, " [Created ")
+            name = idx > 0 ? substr(line, 1, idx - 1) : line
+            if (name == target) { found = 1 }
+        }
+        END { exit found ? 0 : 1 }
+    '; then
         return 0
     fi
     [[ -f "$ZS_EXITED_FILE" ]] && grep -Fxq -- "$s" "$ZS_EXITED_FILE"
@@ -231,21 +287,26 @@ _use_tty_mode() {
 }
 
 _attach_in_tty() {
-    local s="${1:-}" current=""
+    local s="${1:-}" current="" rc=0
     [[ -n "$s" ]] || return 0
-    _unmark_exited "$s"
     if [[ -n "${ZELLIJ:-}" ]]; then
         current=$(_current_session_name)
         if [[ -n "$current" && "$s" == "$current" ]]; then
+            _unmark_exited "$s"
             return 0
         fi
-        if ! zellij action switch-session "$s" 2>/dev/null; then
-            printf "Could not switch to '%s' from inside Zellij. Detach first, then run:\n  zellij attach --create --force-run-commands %s\n" "$s" "$s" >&2
-            return 1
+        if zellij action switch-session "$s" 2>/dev/null; then
+            _unmark_exited "$s"
+            return 0
         fi
-        return 0
+        printf "Could not switch to '%s' from inside Zellij. Detach first, then run:\n  zellij attach --create --force-run-commands %s\n" "$s" "$s" >&2
+        return 1
     fi
-    exec zellij attach --create --force-run-commands "$s"
+    zellij attach --create --force-run-commands "$s" || rc=$?
+    if (( rc == 0 )); then
+        _unmark_exited "$s"
+    fi
+    return "$rc"
 }
 
 _next_session_name() {
@@ -272,26 +333,32 @@ _next_session_name() {
 _open_session() {
     local s="${1:-}" current=""
     [[ -n "$s" ]] || exit 0
-    _unmark_exited "$s"
     if [[ "${ZS_TTY:-0}" == "1" ]]; then
         if [[ -n "${ZELLIJ:-}" ]]; then
             current=$(_current_session_name)
-            if [[ -z "$current" || "$s" != "$current" ]]; then
-                if ! zellij action switch-session "$s" 2>/dev/null; then
-                    printf "Could not switch to '%s' from inside Zellij.\n" "$s"
-                    printf 'press enter to continue... '
-                    read -r _
-                fi
+            if [[ -n "$current" && "$s" == "$current" ]]; then
+                _unmark_exited "$s"
+            elif zellij action switch-session "$s" 2>/dev/null; then
+                _unmark_exited "$s"
+            else
+                printf "Could not switch to '%s' from inside Zellij.\n" "$s"
+                printf 'press enter to continue... '
+                read -r _
             fi
         else
-            zellij attach --create --force-run-commands "$s"
+            if zellij attach --create --force-run-commands "$s"; then
+                _unmark_exited "$s"
+            fi
         fi
         return 0
     fi
     "${ZS_SESSION_ENV[@]}" setsid ghostty -e zellij attach --create --force-run-commands "$s" 2>/dev/null &
     local i=0
     while (( i++ < 20 )); do
-        _session_is_active "$s" && return 0
+        if _session_is_active "$s"; then
+            _unmark_exited "$s"
+            return 0
+        fi
         sleep 0.15
     done
 }
@@ -564,13 +631,53 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
     _ls_cache=$(_clean_zellij_ls)
 
     printf '%s\n' "$_ls_cache" | awk '
-        /^_zs[[:space:]]/ || $1 == "_zs" { next }
-        NF && substr($0, length($1) + 1) ~ /\(EXITED/ { printf "\033[31m%s\033[0m  (exited)\n", $1; next }
-        NF { print $1 }
+        {
+            line = $0
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "") next
+            idx = index(line, " [Created ")
+            if (idx > 0) {
+                name = substr(line, 1, idx - 1)
+                rest = substr(line, idx)
+            } else {
+                name = line
+                rest = ""
+            }
+            if (name == "" || name == "_zs") next
+            if (rest ~ /\(EXITED/) {
+                printf "\033[31m%s\033[0m  (exited)\n", name
+            } else {
+                print name
+            }
+        }
     '
     if [[ -f "$ZS_EXITED_FILE" ]]; then
-        all_ls_names=$(printf '%s\n' "$_ls_cache" | awk 'NF { print $1 }' | sort -u)
-        active_ls_names=$(printf '%s\n' "$_ls_cache" | awk 'NF && substr($0, length($1) + 1) !~ /\(EXITED/ { print $1 }' | sort -u)
+        all_ls_names=$(printf '%s\n' "$_ls_cache" | awk '
+            {
+                line = $0
+                sub(/[[:space:]]+$/, "", line)
+                if (line == "") next
+                idx = index(line, " [Created ")
+                name = idx > 0 ? substr(line, 1, idx - 1) : line
+                if (name != "") print name
+            }
+        ' | sort -u)
+        active_ls_names=$(printf '%s\n' "$_ls_cache" | awk '
+            {
+                line = $0
+                sub(/[[:space:]]+$/, "", line)
+                if (line == "") next
+                idx = index(line, " [Created ")
+                if (idx > 0) {
+                    name = substr(line, 1, idx - 1)
+                    rest = substr(line, idx)
+                } else {
+                    name = line
+                    rest = ""
+                }
+                if (name != "" && rest !~ /\(EXITED/) print name
+            }
+        ' | sort -u)
         while IFS= read -r s; do
             [[ -z "$s" || "$s" == "_zs" ]] && continue
             if grep -Fxq -- "$s" <<< "$active_ls_names"; then
@@ -620,7 +727,6 @@ if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
         s=$(_next_session_name)
         if [[ "${ZS_TTY:-0}" == "1" ]]; then
-            _unmark_exited "$s"
             if [[ -n "${ZS_TARGET_FILE:-}" ]]; then
                 printf '%s\n%s\n' "$s" "$attach_fs" > "$ZS_TARGET_FILE"
             fi
@@ -630,7 +736,6 @@ if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
         exit 0
     fi
     if [[ "${ZS_TTY:-0}" == "1" ]]; then
-        _unmark_exited "$s"
         if [[ -n "${ZS_TARGET_FILE:-}" ]]; then
             printf '%s\n%s\n' "$s" "$attach_fs" > "$ZS_TARGET_FILE"
         fi
@@ -816,6 +921,7 @@ if [[ "${ZS_TTY:-0}" == "1" ]]; then
             _maximize_session_window "$target"
         fi
         _attach_in_tty "$target"
+        exit $?
     fi
     exit 0
 fi
