@@ -6,6 +6,7 @@ ZS_MANAGER_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INN
 ZS_SESSION_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST -u ZS_SUPPRESS_AUTO_ZELLIJ)
 ZS_STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zs"
 ZS_EXITED_FILE="$ZS_STATE_DIR/exited-sessions"
+ZS_EXITED_LOCK="$ZS_STATE_DIR/exited-sessions.lock"
 ZS_NOTICE_FILE="$ZS_STATE_DIR/notice"
 ZS_NEW_SESSION_LABEL=$'\033[1;7;94m✚ Add New Session\033[0m'
 ZS_NEW_SESSION_LABEL_CLEAN='✚ Add New Session'
@@ -15,7 +16,7 @@ DELETE_HINT='d only deletes exited sessions; press k first'
 
 _safe_session_arg() {
     local s="${1:-}"
-    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* && "$s" != *$'\n'* && "$s" != *$'\r'* ]]
+    [[ -n "$s" && "$s" != .* && "$s" != -* && "$s" != */* && "$s" != *\\* && "$s" != *".."* ]]
 }
 
 _valid_session_name() {
@@ -30,31 +31,47 @@ _kdl_escape() {
     printf '%s' "$s"
 }
 
-_name() {
-    local raw="${1:-}" clean
-    if [[ "${ZS_TOKEN_MODE:-0}" == "1" ]]; then
-        case "$raw" in
-            N:)      printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0 ;;
-            A:*|E:*) printf '%s' "${raw#?:}" | base64 -d 2>/dev/null; return 0 ;;
-        esac
-    fi
-    clean=$(printf '%s' "$raw" | sed 's/\x1b\[[0-9;]*m//g')
-    [[ "$clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]] && { printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0; }
-    if [[ "$clean" == *"  (exited)" ]] && ! _session_name_exists "$clean"; then
-        clean="${clean%  (exited)}"
-    fi
-    printf '%s' "$clean"
+_decode_b64_into() {
+    local __var="$1" __b64="$2" __val
+    __val=$(printf '%s' "$__b64" | base64 -d 2>/dev/null; printf 'x')
+    printf -v "$__var" '%s' "${__val%x}"
 }
 
-_zellij_socket_path() {
-    local s="${1:-}" base
+_resolve_name_into() {
+    local __var="$1" __raw="${2:-}" __clean
+    if [[ "${ZS_TOKEN_MODE:-0}" == "1" ]]; then
+        case "$__raw" in
+            N:)      printf -v "$__var" '%s' "$ZS_NEW_SESSION_LABEL"; return 0 ;;
+            A:*|E:*) _decode_b64_into "$__var" "${__raw#?:}"; return 0 ;;
+        esac
+    fi
+    __clean=$(printf '%s' "$__raw" | sed 's/\x1b\[[0-9;]*m//g'; printf 'x')
+    __clean="${__clean%x}"
+    if [[ "$__clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]]; then
+        printf -v "$__var" '%s' "$ZS_NEW_SESSION_LABEL"
+        return 0
+    fi
+    if [[ "$__clean" == *"  (exited)" ]] && ! _session_name_exists "$__clean"; then
+        __clean="${__clean%  (exited)}"
+    fi
+    printf -v "$__var" '%s' "$__clean"
+}
+
+_name() {
+    local __v
+    _resolve_name_into __v "${1:-}"
+    printf '%s' "$__v"
+}
+
+_zellij_socket_path_into() {
+    local __var="$1" s="${2:-}" base
     _safe_session_arg "$s" || return 1
     if [[ -n "${ZELLIJ_SOCKET_DIR:-}" ]]; then
         base="${ZELLIJ_SOCKET_DIR%/}"
-        printf '%s\n' "$base/contract_version_1/$s"
+        printf -v "$__var" '%s' "$base/contract_version_1/$s"
     else
         base="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
-        printf '%s\n' "$base/zellij/contract_version_1/$s"
+        printf -v "$__var" '%s' "$base/zellij/contract_version_1/$s"
     fi
 }
 
@@ -66,25 +83,99 @@ _purge_session_info() {
 
 _purge_session_socket() {
     local s="${1:-}" sock
-    sock=$(_zellij_socket_path "$s") || return 0
+    _zellij_socket_path_into sock "$s" || return 0
     rm -f -- "$sock"
 }
 
-_mark_exited() {
-    local s="${1:-}" tmp
-    [[ "$s" != "_zs" ]] && _safe_session_arg "$s" || return 0
+_exited_store() {
+    local op="${1:-}" target="${2:-}"
     mkdir -p "$ZS_STATE_DIR"
-    tmp=$(mktemp "$ZS_STATE_DIR/.exited.XXXXXX") || return 0
-    { grep -Fxv -- "$s" "$ZS_EXITED_FILE" 2>/dev/null || true; printf '%s\n' "$s"; } > "$tmp"
-    mv "$tmp" "$ZS_EXITED_FILE"
+    ZS_EXITED_FILE="$ZS_EXITED_FILE" ZS_EXITED_LOCK="$ZS_EXITED_LOCK" \
+        python3 - "$op" "$target" <<'PY'
+import base64
+import fcntl
+import os
+import sys
+import tempfile
+
+op = sys.argv[1]
+target = sys.argv[2]
+exited_file = os.environ["ZS_EXITED_FILE"]
+lock_file = os.environ["ZS_EXITED_LOCK"]
+lock_held = os.environ.get("ZS_EXITED_LOCK_HELD") == "1"
+
+def decode_entry(line):
+    if line.startswith("b64:"):
+        try:
+            return base64.b64decode(line[4:].encode("ascii")).decode("utf-8", "surrogateescape")
+        except Exception:
+            return None
+    return line
+
+def encode_entry(name):
+    if "\n" in name or "\r" in name or name.startswith("b64:"):
+        return "b64:" + base64.b64encode(name.encode("utf-8", "surrogateescape")).decode("ascii")
+    return name
+
+lock_fd = None
+try:
+    if not lock_held:
+        lock_fd = open(lock_file, "a+")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+
+    entries = []
+    if os.path.isfile(exited_file):
+        with open(exited_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+            for raw in f:
+                ln = raw.rstrip("\r\n")
+                if not ln:
+                    continue
+                val = decode_entry(ln)
+                if val:
+                    entries.append(val)
+
+    if op == "has":
+        sys.exit(0 if target in entries else 1)
+
+    if op == "add":
+        new_entries = [e for e in entries if e != target]
+        new_entries.append(target)
+    elif op == "remove":
+        if not os.path.isfile(exited_file):
+            sys.exit(0)
+        new_entries = [e for e in entries if e != target]
+    else:
+        sys.exit(2)
+
+    parent = os.path.dirname(exited_file) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".exited.", dir=parent)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as out:
+        for e in new_entries:
+            out.write(encode_entry(e) + "\n")
+    os.replace(tmp, exited_file)
+finally:
+    if lock_fd is not None:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        lock_fd.close()
+PY
+}
+
+_mark_exited() {
+    local s="${1:-}"
+    [[ "$s" != "_zs" ]] && _safe_session_arg "$s" || return 0
+    _exited_store add "$s"
 }
 
 _unmark_exited() {
-    local s="${1:-}" tmp
+    local s="${1:-}"
     [[ -f "$ZS_EXITED_FILE" ]] || return 0
-    tmp=$(mktemp "$ZS_STATE_DIR/.exited.XXXXXX") || return 0
-    grep -Fxv -- "$s" "$ZS_EXITED_FILE" > "$tmp" 2>/dev/null || true
-    mv "$tmp" "$ZS_EXITED_FILE"
+    _exited_store remove "$s"
+}
+
+_is_marked_exited() {
+    local s="${1:-}"
+    [[ -f "$ZS_EXITED_FILE" ]] || return 1
+    _exited_store has "$s"
 }
 
 _socket_server_pid() {
@@ -121,7 +212,7 @@ _kill_pid_gracefully() {
 
 _delete_session_completely() {
     local s="${1:-}" sock server_pid=""
-    sock=$(_zellij_socket_path "$s") || return 0
+    _zellij_socket_path_into sock "$s" || return 0
     if [[ -S "$sock" ]]; then
         server_pid=$(_socket_server_pid "$sock" || true)
     fi
@@ -137,67 +228,88 @@ _clean_zellij_ls() {
     zellij ls 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
 }
 
-_current_session_name() {
-    _clean_zellij_ls | awk '
-        {
-            line = $0
-            sub(/[[:space:]]+$/, "", line)
-            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
-                name = substr(line, 1, RSTART - 1)
-                rest = substr(line, RSTART)
-            } else {
-                name = line
-                rest = ""
-            }
-            if (name != "" && rest ~ /\(current\)/) {
-                print name
-                exit
-            }
-        }
-    '
+_zellij_ls_query() {
+    local mode="${1:-}" target="${2:-}"
+    local py
+    py=$(cat <<'PY'
+import base64
+import re
+import sys
+
+mode = sys.argv[1]
+target = sys.argv[2] if len(sys.argv) > 2 else ""
+meta_re = re.compile(r" \[Created [^\[\]]+ ago\](?: \((?:current|EXITED[^)]*)\))?$")
+
+def parse_records(text):
+    lines = text.splitlines()
+    records = []
+    buf = []
+    has_meta = False
+    for line in lines:
+        trimmed = line.rstrip(" \t")
+        m = meta_re.search(trimmed)
+        if m:
+            has_meta = True
+            prefix = trimmed[:m.start()]
+            rest = trimmed[m.start():]
+            name = "\n".join(buf + [prefix]) if buf else prefix
+            buf = []
+            if name:
+                records.append((name, rest))
+        else:
+            buf.append(line)
+    if not has_meta:
+        for line in lines:
+            if line.strip():
+                records.append((line, ""))
+    return records
+
+records = parse_records(sys.stdin.read())
+if mode == "current_b64":
+    for name, rest in records:
+        if "(current)" in rest:
+            print(base64.b64encode(name.encode("utf-8", "surrogateescape")).decode("ascii"))
+            sys.exit(0)
+    sys.exit(1)
+elif mode == "is_active":
+    for name, rest in records:
+        if name == target and "(EXITED" not in rest:
+            sys.exit(0)
+    sys.exit(1)
+elif mode == "exists":
+    for name, _ in records:
+        if name == target:
+            sys.exit(0)
+    sys.exit(1)
+sys.exit(2)
+PY
+)
+    _clean_zellij_ls | python3 -c "$py" "$mode" "$target"
+}
+
+_current_session_name_into() {
+    local __var="$1" b64
+    b64=$(_zellij_ls_query current_b64 || true)
+    if [[ -n "$b64" ]]; then
+        _decode_b64_into "$__var" "$b64"
+    else
+        printf -v "$__var" '%s' ""
+    fi
 }
 
 _session_is_active() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
-    _clean_zellij_ls | ZS_TARGET="$s" awk '
-        BEGIN { target = ENVIRON["ZS_TARGET"] }
-        {
-            line = $0
-            sub(/[[:space:]]+$/, "", line)
-            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
-                name = substr(line, 1, RSTART - 1)
-                rest = substr(line, RSTART)
-            } else {
-                name = line
-                rest = ""
-            }
-            if (name == target && rest !~ /\(EXITED/) { found = 1 }
-        }
-        END { exit found ? 0 : 1 }
-    '
+    _zellij_ls_query is_active "$s"
 }
 
 _session_name_exists() {
     local s="${1:-}"
     [[ -n "$s" ]] || return 1
-    if _clean_zellij_ls | ZS_TARGET="$s" awk '
-        BEGIN { target = ENVIRON["ZS_TARGET"] }
-        {
-            line = $0
-            sub(/[[:space:]]+$/, "", line)
-            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
-                name = substr(line, 1, RSTART - 1)
-            } else {
-                name = line
-            }
-            if (name == target) { found = 1 }
-        }
-        END { exit found ? 0 : 1 }
-    '; then
+    if _zellij_ls_query exists "$s"; then
         return 0
     fi
-    [[ -f "$ZS_EXITED_FILE" ]] && grep -Fxq -- "$s" "$ZS_EXITED_FILE"
+    _is_marked_exited "$s"
 }
 
 _run_local_wmctrl() {
@@ -293,7 +405,7 @@ _attach_in_tty() {
     local s="${1:-}" current="" rc=0
     [[ -n "$s" ]] || return 0
     if [[ -n "${ZELLIJ:-}" ]]; then
-        current=$(_current_session_name)
+        _current_session_name_into current
         if [[ -n "$current" && "$s" == "$current" ]]; then
             _unmark_exited "$s"
             return 0
@@ -338,7 +450,7 @@ _open_session() {
     [[ -n "$s" ]] || exit 0
     if [[ "${ZS_TTY:-0}" == "1" ]]; then
         if [[ -n "${ZELLIJ:-}" ]]; then
-            current=$(_current_session_name)
+            _current_session_name_into current
             if [[ -n "$current" && "$s" == "$current" ]]; then
                 _unmark_exited "$s"
             elif env -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST zellij action switch-session "$s" 2>/dev/null; then
@@ -495,16 +607,17 @@ if [[ "${1:-}" == "--preview" ]]; then
         case "$session" in
             N:)  _print_new_preview; exit 0 ;;
             E:*) _print_exited_preview; exit 0 ;;
-            A:*) s=$(printf '%s' "${session#A:}" | base64 -d 2>/dev/null || true) ;;
+            A:*) _decode_b64_into s "${session#A:}" ;;
             *)   s="$session" ;;
         esac
     else
-        session_clean=$(printf '%s' "$session" | sed 's/\x1b\[[0-9;]*m//g')
+        session_clean=$(printf '%s' "$session" | sed 's/\x1b\[[0-9;]*m//g'; printf 'x')
+        session_clean="${session_clean%x}"
         if [[ "$session_clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]]; then
             _print_new_preview
             exit 0
         fi
-        s=$(_name "$session_clean")
+        _resolve_name_into s "$session_clean"
         if [[ "$session_clean" == *"  (exited)" ]] && ! _session_is_active "$session_clean"; then
             _print_exited_preview
             exit 0
@@ -652,50 +765,93 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
     _fzf_list=0
     [[ "${2:-}" == "--fzf" ]] && _fzf_list=1
     _ls_cache=$(_clean_zellij_ls)
+    mkdir -p "$ZS_STATE_DIR"
     _list_py=$(cat <<'PY'
 import base64
+import fcntl
 import os
 import re
+import subprocess
 import sys
 import tempfile
 
 fzf = os.environ.get("ZS_FZF_LIST") == "1"
 exited_file = os.environ.get("ZS_EXITED_FILE", "")
+lock_file = os.environ.get("ZS_EXITED_LOCK", "")
 new_label = os.environ.get("ZS_NEW_SESSION_LABEL", "")
+ansi_re = re.compile(r"\x1b\[[0-9;]*m")
 meta_re = re.compile(r" \[Created [^\[\]]+ ago\](?: \((?:current|EXITED[^)]*)\))?$")
 
+def parse_records(text):
+    lines = text.splitlines()
+    records = []
+    buf = []
+    has_meta = False
+    for line in lines:
+        trimmed = line.rstrip(" \t")
+        m = meta_re.search(trimmed)
+        if m:
+            has_meta = True
+            prefix = trimmed[:m.start()]
+            rest = trimmed[m.start():]
+            name = "\n".join(buf + [prefix]) if buf else prefix
+            buf = []
+            if name:
+                records.append((name, rest))
+        else:
+            buf.append(line)
+    if not has_meta:
+        for line in lines:
+            if line.strip():
+                records.append((line, ""))
+    return records
+
+def decode_entry(line):
+    if line.startswith("b64:"):
+        try:
+            return base64.b64decode(line[4:].encode("ascii")).decode("utf-8", "surrogateescape")
+        except Exception:
+            return None
+    return line
+
+def encode_entry(name):
+    if "\n" in name or "\r" in name or name.startswith("b64:"):
+        return "b64:" + base64.b64encode(name.encode("utf-8", "surrogateescape")).decode("ascii")
+    return name
+
 def tok(kind, name):
-    return f"{kind}:{base64.b64encode(name.encode('utf-8')).decode('ascii')}"
+    return f"{kind}:{base64.b64encode(name.encode('utf-8', 'surrogateescape')).decode('ascii')}"
+
+def display_name(name):
+    return name.replace("\r", "⏎").replace("\n", "⏎")
 
 def emit_active(name):
+    disp = display_name(name)
     if fzf:
-        print(f"{tok('A', name)}\t{name}")
+        print(f"{tok('A', name)}\t{disp}")
     else:
-        print(name)
+        print(disp)
 
 def emit_exited(name):
+    disp = display_name(name)
     if fzf:
-        print(f"{tok('E', name)}\t\033[31m{name}\033[0m  (exited)")
+        print(f"{tok('E', name)}\t\033[31m{disp}\033[0m  (exited)")
     else:
-        print(f"\033[31m{name}\033[0m  (exited)")
+        print(f"\033[31m{disp}\033[0m  (exited)")
 
+def fresh_active_names():
+    try:
+        res = subprocess.run(["zellij", "ls"], capture_output=True, text=True, check=False)
+        clean = ansi_re.sub("", res.stdout or "")
+        return {n for n, r in parse_records(clean) if "(EXITED" not in r}
+    except Exception:
+        return set()
+
+records = parse_records(sys.stdin.read())
 all_ls_names = set()
 active_ls_names = set()
 
-for raw in sys.stdin:
-    line = raw.rstrip("\r\n")
-    if not line.strip():
-        continue
-    trimmed = line.rstrip(" \t")
-    m = meta_re.search(trimmed)
-    if m:
-        name = trimmed[:m.start()]
-        rest = trimmed[m.start():]
-    else:
-        name = line
-        rest = ""
-    if not name:
-        continue
+for name, rest in records:
     all_ls_names.add(name)
     is_exited = "(EXITED" in rest
     if not is_exited:
@@ -707,33 +863,51 @@ for raw in sys.stdin:
     else:
         emit_active(name)
 
-if exited_file and os.path.isfile(exited_file):
+if exited_file and lock_file:
+    lock_fd = None
     try:
-        with open(exited_file, "r", encoding="utf-8", errors="surrogateescape") as f:
-            exited_lines = [ln.rstrip("\r\n") for ln in f]
+        lock_fd = open(lock_file, "a+")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        if os.path.isfile(exited_file):
+            with open(exited_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+                exited_entries = []
+                for raw in f:
+                    ln = raw.rstrip("\r\n")
+                    if not ln:
+                        continue
+                    val = decode_entry(ln)
+                    if val and val != "_zs":
+                        exited_entries.append(val)
+
+            prune_candidates = {s for s in exited_entries if s in active_ls_names}
+            confirmed_active = set()
+            if prune_candidates:
+                live_active = fresh_active_names()
+                confirmed_active = prune_candidates & live_active
+
+            kept = []
+            pruned = False
+            for s in exited_entries:
+                if s in confirmed_active:
+                    pruned = True
+                    continue
+                kept.append(s)
+                if s not in all_ls_names:
+                    emit_exited(s)
+
+            if pruned:
+                parent = os.path.dirname(exited_file) or "."
+                fd, tmp = tempfile.mkstemp(prefix=".exited.", dir=parent)
+                with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as out:
+                    for s in kept:
+                        out.write(encode_entry(s) + "\n")
+                os.replace(tmp, exited_file)
     except OSError:
-        exited_lines = []
-    kept = []
-    pruned = False
-    for s in exited_lines:
-        if not s or s == "_zs":
-            continue
-        if s in active_ls_names:
-            pruned = True
-            continue
-        kept.append(s)
-        if s not in all_ls_names:
-            emit_exited(s)
-    if pruned:
-        try:
-            parent = os.path.dirname(exited_file) or "."
-            fd, tmp = tempfile.mkstemp(prefix=".exited.", dir=parent)
-            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as out:
-                for s in kept:
-                    out.write(s + "\n")
-            os.replace(tmp, exited_file)
-        except OSError:
-            pass
+        pass
+    finally:
+        if lock_fd is not None:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            lock_fd.close()
 
 if fzf:
     print(f"N:\t{new_label}")
@@ -742,7 +916,7 @@ else:
 PY
 )
     printf '%s\n' "$_ls_cache" \
-        | ZS_FZF_LIST="$_fzf_list" ZS_EXITED_FILE="$ZS_EXITED_FILE" ZS_NEW_SESSION_LABEL="$ZS_NEW_SESSION_LABEL" \
+        | ZS_FZF_LIST="$_fzf_list" ZS_EXITED_FILE="$ZS_EXITED_FILE" ZS_EXITED_LOCK="$ZS_EXITED_LOCK" ZS_NEW_SESSION_LABEL="$ZS_NEW_SESSION_LABEL" \
           python3 -c "$_list_py"
     exit 0
 fi
@@ -751,12 +925,17 @@ fi
 if [[ "${1:-}" =~ ^--(kill|delete|force)$ ]]; then
     mode="${1#--}"; shift
     for raw in "$@"; do
-        s=$(_name "$raw")
+        _resolve_name_into s "$raw"
         [[ -z "$s" || "$s" == "$ZS_NEW_SESSION_LABEL" ]] && continue
         case "$mode" in
-            kill)   if zellij kill-session "$s" 2>/dev/null; then
-                        _mark_exited "$s"
-                    fi ;;
+            kill)   mkdir -p "$ZS_STATE_DIR"
+                    (
+                        flock -x 9
+                        export ZS_EXITED_LOCK_HELD=1
+                        if zellij kill-session "$s" 2>/dev/null; then
+                            _mark_exited "$s"
+                        fi
+                    ) 9>>"$ZS_EXITED_LOCK" ;;
             delete) if _session_is_active "$s"; then
                         _set_notice "$DELETE_HINT" 3
                         continue
@@ -764,7 +943,7 @@ if [[ "${1:-}" =~ ^--(kill|delete|force)$ ]]; then
                     if zellij delete-session "$s" 2>/dev/null; then
                         _unmark_exited "$s"
                         _purge_session_info "$s"
-                    elif [[ -f "$ZS_EXITED_FILE" ]] && grep -Fxq -- "$s" "$ZS_EXITED_FILE"; then
+                    elif _is_marked_exited "$s"; then
                         _unmark_exited "$s"
                         _purge_session_info "$s"
                     fi ;;
@@ -778,13 +957,13 @@ fi
 if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
     attach_fs=0
     [[ "${1:-}" == "--attach-fullscreen" ]] && attach_fs=1
-    s=$(_name "${2:-}")
+    _resolve_name_into s "${2:-}"
     [[ -z "$s" ]] && exit 0
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
         s=$(_next_session_name)
         if [[ "${ZS_TTY:-0}" == "1" ]]; then
             if [[ -n "${ZS_TARGET_FILE:-}" ]]; then
-                printf '%s\n%s\n' "$s" "$attach_fs" > "$ZS_TARGET_FILE"
+                printf '%s\n%s\n' "$(printf '%s' "$s" | base64 | tr -d '\n')" "$attach_fs" > "$ZS_TARGET_FILE"
             fi
             exit 0
         fi
@@ -793,7 +972,7 @@ if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
     fi
     if [[ "${ZS_TTY:-0}" == "1" ]]; then
         if [[ -n "${ZS_TARGET_FILE:-}" ]]; then
-            printf '%s\n%s\n' "$s" "$attach_fs" > "$ZS_TARGET_FILE"
+            printf '%s\n%s\n' "$(printf '%s' "$s" | base64 | tr -d '\n')" "$attach_fs" > "$ZS_TARGET_FILE"
         fi
         exit 0
     fi
@@ -805,7 +984,7 @@ if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
 fi
 
 if [[ "${1:-}" == "--rename" ]]; then
-    s=$(_name "${2:-}")
+    _resolve_name_into s "${2:-}"
     [[ -z "$s" ]] && exit 0
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
         newname=$(
@@ -966,13 +1145,17 @@ tput cnorm 2>/dev/null
 
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     target=""
+    target_b64=""
     target_fs=0
     if [[ -n "${ZS_TARGET_FILE:-}" && -f "$ZS_TARGET_FILE" ]]; then
         {
-            IFS= read -r target || true
+            IFS= read -r target_b64 || true
             IFS= read -r target_fs || true
         } < "$ZS_TARGET_FILE"
         rm -f "$ZS_TARGET_FILE"
+    fi
+    if [[ -n "$target_b64" ]]; then
+        _decode_b64_into target "$target_b64"
     fi
     if [[ -n "$target" ]]; then
         if [[ "$target_fs" == "1" || "${ZS_MAXIMIZE_HOST:-0}" == "1" || "${ZS_FULLSCREEN_HOST:-0}" == "1" ]]; then
