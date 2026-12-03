@@ -31,10 +31,18 @@ _kdl_escape() {
 }
 
 _name() {
-    local clean
-    clean=$(printf '%s' "$1" | sed 's/\x1b\[[0-9;]*m//g')
+    local raw="${1:-}" clean
+    if [[ "${ZS_TOKEN_MODE:-0}" == "1" ]]; then
+        case "$raw" in
+            N:*) printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0 ;;
+            A:*|E:*) printf '%s' "${raw#?:}"; return 0 ;;
+        esac
+    fi
+    clean=$(printf '%s' "$raw" | sed 's/\x1b\[[0-9;]*m//g')
     [[ "$clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]] && { printf '%s' "$ZS_NEW_SESSION_LABEL"; return 0; }
-    clean="${clean%  (exited)}"
+    if [[ "$clean" == *"  (exited)" ]] && ! _session_name_exists "$clean"; then
+        clean="${clean%  (exited)}"
+    fi
     printf '%s' "$clean"
 }
 
@@ -43,13 +51,7 @@ _zellij_socket_path() {
     _safe_session_arg "$s" || return 1
     if [[ -n "${ZELLIJ_SOCKET_DIR:-}" ]]; then
         base="${ZELLIJ_SOCKET_DIR%/}"
-        if [[ -S "$base/contract_version_1/$s" ]]; then
-            printf '%s\n' "$base/contract_version_1/$s"
-        elif [[ -S "$base/$s" ]]; then
-            printf '%s\n' "$base/$s"
-        else
-            printf '%s\n' "$base/contract_version_1/$s"
-        fi
+        printf '%s\n' "$base/contract_version_1/$s"
     else
         base="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
         printf '%s\n' "$base/zellij/contract_version_1/$s"
@@ -127,7 +129,7 @@ _delete_session_completely() {
     if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
         _kill_pid_gracefully "$server_pid"
     fi
-    _purge_session_socket "$s"
+    rm -f -- "$sock"
     _purge_session_info "$s"
 }
 
@@ -140,10 +142,9 @@ _current_session_name() {
         {
             line = $0
             sub(/[[:space:]]+$/, "", line)
-            idx = index(line, " [Created ")
-            if (idx > 0) {
-                name = substr(line, 1, idx - 1)
-                rest = substr(line, idx)
+            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
+                name = substr(line, 1, RSTART - 1)
+                rest = substr(line, RSTART)
             } else {
                 name = line
                 rest = ""
@@ -164,10 +165,9 @@ _session_is_active() {
         {
             line = $0
             sub(/[[:space:]]+$/, "", line)
-            idx = index(line, " [Created ")
-            if (idx > 0) {
-                name = substr(line, 1, idx - 1)
-                rest = substr(line, idx)
+            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
+                name = substr(line, 1, RSTART - 1)
+                rest = substr(line, RSTART)
             } else {
                 name = line
                 rest = ""
@@ -186,8 +186,11 @@ _session_name_exists() {
         {
             line = $0
             sub(/[[:space:]]+$/, "", line)
-            idx = index(line, " [Created ")
-            name = idx > 0 ? substr(line, 1, idx - 1) : line
+            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
+                name = substr(line, 1, RSTART - 1)
+            } else {
+                name = line
+            }
             if (name == target) { found = 1 }
         }
         END { exit found ? 0 : 1 }
@@ -295,15 +298,15 @@ _attach_in_tty() {
             _unmark_exited "$s"
             return 0
         fi
-        if zellij action switch-session "$s" 2>/dev/null; then
+        if env -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST zellij action switch-session "$s" 2>/dev/null; then
             _unmark_exited "$s"
             return 0
         fi
         printf "Could not switch to '%s' from inside Zellij. Detach first, then run:\n  zellij attach --create --force-run-commands %s\n" "$s" "$s" >&2
         return 1
     fi
-    zellij attach --create --force-run-commands "$s" || rc=$?
-    if (( rc == 0 )); then
+    "${ZS_SESSION_ENV[@]}" zellij attach --create --force-run-commands "$s" || rc=$?
+    if (( rc == 0 )) && _session_is_active "$s"; then
         _unmark_exited "$s"
     fi
     return "$rc"
@@ -338,7 +341,7 @@ _open_session() {
             current=$(_current_session_name)
             if [[ -n "$current" && "$s" == "$current" ]]; then
                 _unmark_exited "$s"
-            elif zellij action switch-session "$s" 2>/dev/null; then
+            elif env -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST zellij action switch-session "$s" 2>/dev/null; then
                 _unmark_exited "$s"
             else
                 printf "Could not switch to '%s' from inside Zellij.\n" "$s"
@@ -346,7 +349,7 @@ _open_session() {
                 read -r _
             fi
         else
-            if zellij attach --create --force-run-commands "$s"; then
+            if "${ZS_SESSION_ENV[@]}" zellij attach --create --force-run-commands "$s" && _session_is_active "$s"; then
                 _unmark_exited "$s"
             fi
         fi
@@ -459,13 +462,18 @@ LAYOUT
     fi
 fi
 
+ZS_TOKEN_MODE=0
+if [[ "${1:-}" == "--token" ]]; then
+    ZS_TOKEN_MODE=1
+    shift
+fi
+
 # ── Preview ────────────────────────────────────────────────────────────────────
 if [[ "${1:-}" == "--preview" ]]; then
     session="${2:-}"
     [[ -z "$session" ]] && exit 0
     _show_notice_if_any || true
-    session_clean=$(printf '%s' "$session" | sed 's/\x1b\[[0-9;]*m//g')
-    if [[ "$session_clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]]; then
+    _print_new_preview() {
         printf '\n\n\n\n'
         printf '        +----------------------------------+\n'
         printf '        | \033[1;3;34m★ ★ ★ Create a new session ★ ★ ★\033[0m |\n'
@@ -473,9 +481,7 @@ if [[ "${1:-}" == "--preview" ]]; then
         printf '        |      \033[34m\033[1ma\033[0m open with an auto name    |\n'
         printf '        |     \033[34m\033[1mr\033[0m name it first, then open   |\n'
         printf '        +----------------------------------+\n'
-        exit 0
-    fi
-    s=$(_name "$session_clean")
+    }
     _print_exited_preview() {
         printf '\n\n\n\n'
         printf '        +----------------------------------+\n'
@@ -485,9 +491,24 @@ if [[ "${1:-}" == "--preview" ]]; then
         printf '        |     \033[1md\033[0m delete this session        |\n'
         printf '        +----------------------------------+\n'
     }
-    if [[ "$session_clean" == *"(exited)"* ]]; then
-        _print_exited_preview
-        exit 0
+    if [[ "$ZS_TOKEN_MODE" == "1" ]]; then
+        case "$session" in
+            N:*) _print_new_preview; exit 0 ;;
+            E:*) _print_exited_preview; exit 0 ;;
+            A:*) s="${session#A:}" ;;
+            *)   s="$session" ;;
+        esac
+    else
+        session_clean=$(printf '%s' "$session" | sed 's/\x1b\[[0-9;]*m//g')
+        if [[ "$session_clean" == "$ZS_NEW_SESSION_LABEL_CLEAN" ]]; then
+            _print_new_preview
+            exit 0
+        fi
+        s=$(_name "$session_clean")
+        if [[ "$session_clean" == *"  (exited)" ]] && ! _session_is_active "$session_clean"; then
+            _print_exited_preview
+            exit 0
+        fi
     fi
     _layout_dump=$(zellij --session "$s" action dump-layout 2>/dev/null || true)
     if [[ -z "$_layout_dump" ]] && ! _session_is_active "$s"; then
@@ -628,26 +649,36 @@ fi
 
 # ── Session list ───────────────────────────────────────────────────────────────
 if [[ "${1:-}" == "--list-sessions" ]]; then
+    _fzf_list=0
+    [[ "${2:-}" == "--fzf" ]] && _fzf_list=1
     _ls_cache=$(_clean_zellij_ls)
 
-    printf '%s\n' "$_ls_cache" | awk '
+    printf '%s\n' "$_ls_cache" | ZS_FZF_LIST="$_fzf_list" awk '
+        BEGIN { fzf = ENVIRON["ZS_FZF_LIST"] == "1" }
         {
             line = $0
             sub(/[[:space:]]+$/, "", line)
             if (line == "") next
-            idx = index(line, " [Created ")
-            if (idx > 0) {
-                name = substr(line, 1, idx - 1)
-                rest = substr(line, idx)
+            if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
+                name = substr(line, 1, RSTART - 1)
+                rest = substr(line, RSTART)
             } else {
                 name = line
                 rest = ""
             }
             if (name == "" || name == "_zs") next
             if (rest ~ /\(EXITED/) {
-                printf "\033[31m%s\033[0m  (exited)\n", name
+                if (fzf) {
+                    printf "E:%s\t\033[31m%s\033[0m  (exited)\n", name, name
+                } else {
+                    printf "\033[31m%s\033[0m  (exited)\n", name
+                }
             } else {
-                print name
+                if (fzf) {
+                    printf "A:%s\t%s\n", name, name
+                } else {
+                    print name
+                }
             }
         }
     '
@@ -657,8 +688,11 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
                 line = $0
                 sub(/[[:space:]]+$/, "", line)
                 if (line == "") next
-                idx = index(line, " [Created ")
-                name = idx > 0 ? substr(line, 1, idx - 1) : line
+                if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
+                    name = substr(line, 1, RSTART - 1)
+                } else {
+                    name = line
+                }
                 if (name != "") print name
             }
         ' | sort -u)
@@ -667,10 +701,9 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
                 line = $0
                 sub(/[[:space:]]+$/, "", line)
                 if (line == "") next
-                idx = index(line, " [Created ")
-                if (idx > 0) {
-                    name = substr(line, 1, idx - 1)
-                    rest = substr(line, idx)
+                if (match(line, / \[Created [^\[\]]+ ago\]( \((current|EXITED[^)]*)\))?$/)) {
+                    name = substr(line, 1, RSTART - 1)
+                    rest = substr(line, RSTART)
                 } else {
                     name = line
                     rest = ""
@@ -683,11 +716,19 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
             if grep -Fxq -- "$s" <<< "$active_ls_names"; then
                 _unmark_exited "$s"
             elif ! grep -Fxq -- "$s" <<< "$all_ls_names"; then
-                printf '\033[31m%s\033[0m  (exited)\n' "$s"
+                if [[ "$_fzf_list" == "1" ]]; then
+                    printf 'E:%s\t\033[31m%s\033[0m  (exited)\n' "$s" "$s"
+                else
+                    printf '\033[31m%s\033[0m  (exited)\n' "$s"
+                fi
             fi
         done < "$ZS_EXITED_FILE"
     fi
-    printf '%s\n' "$ZS_NEW_SESSION_LABEL"
+    if [[ "$_fzf_list" == "1" ]]; then
+        printf 'N:\t%s\n' "$ZS_NEW_SESSION_LABEL"
+    else
+        printf '%s\n' "$ZS_NEW_SESSION_LABEL"
+    fi
     exit 0
 fi
 
@@ -857,7 +898,7 @@ if [[ "${ZS_TTY:-0}" == "1" ]]; then
 fi
 trap 'rm -f "${ZS_TARGET_FILE:-}"; stty sane 2>/dev/null; tput cnorm 2>/dev/null; exit 0' INT TERM HUP
 
-sessions=$("$SCRIPT" --list-sessions)
+sessions=$("$SCRIPT" --list-sessions --fzf)
 
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     fzf_header="$HEADER_TTY"
@@ -871,33 +912,35 @@ fzf_args=(
     --multi
     --ansi
     --disabled
+    --delimiter=$'\t'
+    --with-nth=2
     --layout=reverse
     --border
     --prompt="zellij > "
     --header="$fzf_header"
-    --preview="timeout 6 \"$SCRIPT\" --preview {} 2>/dev/null || echo '(preview timeout)'"
+    --preview="timeout 6 \"$SCRIPT\" --token --preview {1} 2>/dev/null || echo '(preview timeout)'"
     --preview-window="right:50%:wrap"
     --bind="ctrl-c:abort"
     --bind="return:toggle"
     --bind="ctrl-a:select-all"
     --bind="esc:track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )"
     --bind="/:enable-search+unbind($search_keys)+change-prompt(search > )"
-    --bind="k:execute-silent(\"$SCRIPT\" --kill {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all"
-    --bind="d:execute-silent(\"$SCRIPT\" --delete {+})+reload(\"$SCRIPT\" --list-sessions)+refresh-preview+deselect-all"
-    --bind="f:execute-silent(\"$SCRIPT\" --force {+})+reload(\"$SCRIPT\" --list-sessions)+deselect-all"
-    --bind="r:execute(\"$SCRIPT\" --rename {})+reload(\"$SCRIPT\" --list-sessions)"
+    --bind="k:execute-silent(\"$SCRIPT\" --token --kill {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+deselect-all"
+    --bind="d:execute-silent(\"$SCRIPT\" --token --delete {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+refresh-preview+deselect-all"
+    --bind="f:execute-silent(\"$SCRIPT\" --token --force {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+deselect-all"
+    --bind="r:execute(\"$SCRIPT\" --token --rename {1})+reload(\"$SCRIPT\" --list-sessions --fzf)"
 )
 
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     fzf_args+=(
-        --bind="a:execute-silent(\"$SCRIPT\" --attach {})+abort"
-        --bind="A:execute-silent(\"$SCRIPT\" --attach-fullscreen {})+abort"
+        --bind="a:execute-silent(\"$SCRIPT\" --token --attach {1})+abort"
+        --bind="A:execute-silent(\"$SCRIPT\" --token --attach-fullscreen {1})+abort"
     )
 else
     clear
     fzf_args+=(
         --height=100%
-        --bind="a:execute-silent(\"$SCRIPT\" --attach {})+reload(\"$SCRIPT\" --list-sessions)"
+        --bind="a:execute-silent(\"$SCRIPT\" --token --attach {1})+reload(\"$SCRIPT\" --list-sessions --fzf)"
     )
 fi
 
