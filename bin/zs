@@ -67,48 +67,60 @@ _unmark_exited() {
     mv "$tmp" "$ZS_EXITED_FILE"
 }
 
-_kill_stale_server() {
-    local s="${1:-}" pid cmd
-    local -a pids=()
-    _safe_session_arg "$s" || return 0
-    while read -r pid; do
-        [[ -z "$pid" ]] && continue
-        cmd=$(ps -p "$pid" -o args= 2>/dev/null || true)
-        case "$cmd" in
-            *"zellij --server "*/contract_version_1/"$s")
-                kill "$pid" 2>/dev/null || true
-                pids+=("$pid")
-                ;;
-        esac
-    done < <(pgrep -f "zellij --server .*/contract_version_1/" 2>/dev/null || true)
+_socket_server_pid() {
+    local sock="${1:-}"
+    [[ -S "$sock" ]] || return 1
+    python3 - "$sock" <<'PY' 2>/dev/null
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    s.connect(sys.argv[1])
+    pid, _, _ = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if pid > 0:
+        print(pid)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
 
-    if (( ${#pids[@]} > 0 )); then
-        local i=0 alive
-        while (( i++ < 5 )); do
-            alive=0
-            for pid in "${pids[@]}"; do
-                kill -0 "$pid" 2>/dev/null && alive=1
-            done
-            (( alive == 0 )) && break
-            sleep 0.1
-        done
-        for pid in "${pids[@]}"; do
-            kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
-        done
-    fi
+_kill_pid_gracefully() {
+    local pid="${1:-}" comm i=0
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+    [[ "$comm" == *zellij* ]] || return 0
+    kill "$pid" 2>/dev/null || true
+    while (( i++ < 5 )); do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
 }
 
 _delete_session_completely() {
-    local s="${1:-}"
+    local s="${1:-}" runtime_dir sock server_pid=""
     _safe_session_arg "$s" || return 0
+    runtime_dir="${XDG_RUNTIME_DIR:-/tmp/zellij-$(id -u)}"
+    sock="$runtime_dir/zellij/contract_version_1/$s"
+    if [[ -S "$sock" ]]; then
+        server_pid=$(_socket_server_pid "$sock" || true)
+    fi
     zellij delete-session --force "$s" >/dev/null 2>&1 || true
-    _kill_stale_server "$s"
+    if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
+        _kill_pid_gracefully "$server_pid"
+    fi
     _purge_session_socket "$s"
     _purge_session_info "$s"
 }
 
 _clean_zellij_ls() {
     zellij ls 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+}
+
+_current_session_name() {
+    _clean_zellij_ls | awk '/\(current\)/{print $1; exit}'
 }
 
 _session_is_active() {
@@ -204,11 +216,10 @@ _maximize_session_window() {
 }
 
 _rename_session_window() {
-    [[ "${ZS_TTY:-0}" == "1" ]] && return 0
     local old="${1:-}" new="${2:-}" win_id
     win_id=$(_find_session_window_id "$old") || return 0
     [[ -n "$win_id" ]] || return 0
-    _run_local_wmctrl -i -r "$win_id" -T "zs-$new" >/dev/null 2>&1 || true
+    _run_local_wmctrl -i -r "$win_id" -T "$new" >/dev/null 2>&1 || true
 }
 
 _use_tty_mode() {
@@ -220,11 +231,12 @@ _use_tty_mode() {
 }
 
 _attach_in_tty() {
-    local s="${1:-}"
+    local s="${1:-}" current=""
     [[ -n "$s" ]] || return 0
     _unmark_exited "$s"
     if [[ -n "${ZELLIJ:-}" ]]; then
-        if [[ "$s" == "${ZELLIJ_SESSION_NAME:-}" ]]; then
+        current=$(_current_session_name)
+        if [[ -n "$current" && "$s" == "$current" ]]; then
             return 0
         fi
         if ! zellij action switch-session "$s" 2>/dev/null; then
@@ -258,12 +270,13 @@ _next_session_name() {
 }
 
 _open_session() {
-    local s="${1:-}"
+    local s="${1:-}" current=""
     [[ -n "$s" ]] || exit 0
     _unmark_exited "$s"
     if [[ "${ZS_TTY:-0}" == "1" ]]; then
         if [[ -n "${ZELLIJ:-}" ]]; then
-            if [[ "$s" != "${ZELLIJ_SESSION_NAME:-}" ]]; then
+            current=$(_current_session_name)
+            if [[ -z "$current" || "$s" != "$current" ]]; then
                 if ! zellij action switch-session "$s" 2>/dev/null; then
                     printf "Could not switch to '%s' from inside Zellij.\n" "$s"
                     printf 'press enter to continue... '
@@ -275,7 +288,7 @@ _open_session() {
         fi
         return 0
     fi
-    "${ZS_SESSION_ENV[@]}" setsid ghostty --title="zs-$s" -e zellij attach --create --force-run-commands "$s" 2>/dev/null &
+    "${ZS_SESSION_ENV[@]}" setsid ghostty -e zellij attach --create --force-run-commands "$s" 2>/dev/null &
     local i=0
     while (( i++ < 20 )); do
         _session_is_active "$s" && return 0
@@ -353,15 +366,18 @@ if [[ -z "${ZS_INNER:-}" && $# -eq 0 ]]; then
         export ZS_TTY=1
         export ZS_INNER=1
     else
+        mkdir -p "$ZS_STATE_DIR"
+        _mgr_pid_file="$ZS_STATE_DIR/manager.pid"
+        printf '%s\n' "$$" > "$_mgr_pid_file"
         _delete_session_completely _zs
 
         _layout=$(mktemp "${TMPDIR:-/tmp}/zs_layout_XXXXXX.kdl")
-        trap 'rm -f "$_layout"; _delete_session_completely _zs' EXIT
+        trap 'rm -f "$_layout"; if [[ "$(cat "$_mgr_pid_file" 2>/dev/null || true)" == "$$" ]]; then rm -f "$_mgr_pid_file"; _delete_session_completely _zs; fi' EXIT
         _script_kdl=$(_kdl_escape "$SCRIPT")
         cat > "$_layout" <<LAYOUT
 layout {
     tab name="zs" {
-        pane command="bash" close_on_exit=true {
+        pane name="zs" command="bash" close_on_exit=true {
             args "-lc" "ZS_INNER=1 exec \"\$1\"" "--" "$_script_kdl"
             start_suspended false
         }
@@ -393,7 +409,7 @@ if [[ "${1:-}" == "--preview" ]]; then
         exit 0
     fi
     s=$(_name "$session_clean")
-    if [[ "$session_clean" == *"(exited)"* ]] || ! _session_is_active "$s"; then
+    _print_exited_preview() {
         printf '\n\n\n\n'
         printf '        +----------------------------------+\n'
         printf '        |         \033[31mexited session\033[0m           |\n'
@@ -401,6 +417,14 @@ if [[ "${1:-}" == "--preview" ]]; then
         printf '        |     \033[1ma\033[0m resurrect this session     |\n'
         printf '        |     \033[1md\033[0m delete this session        |\n'
         printf '        +----------------------------------+\n'
+    }
+    if [[ "$session_clean" == *"(exited)"* ]]; then
+        _print_exited_preview
+        exit 0
+    fi
+    _layout_dump=$(zellij --session "$s" action dump-layout 2>/dev/null || true)
+    if [[ -z "$_layout_dump" ]] && ! _session_is_active "$s"; then
+        _print_exited_preview
         exit 0
     fi
     _preview_py=$(cat <<'PY'
@@ -531,7 +555,7 @@ else:
         print()
 PY
 )
-    zellij --session "$s" action dump-layout 2>/dev/null | python3 -c "$_preview_py" 2>/dev/null || echo "(preview unavailable)"
+    printf '%s\n' "$_layout_dump" | python3 -c "$_preview_py" 2>/dev/null || echo "(preview unavailable)"
     exit 0
 fi
 
@@ -545,10 +569,13 @@ if [[ "${1:-}" == "--list-sessions" ]]; then
         NF { print $1 }
     '
     if [[ -f "$ZS_EXITED_FILE" ]]; then
-        active_names=$(printf '%s\n' "$_ls_cache" | awk 'NF { print $1 }' | sort -u)
+        all_ls_names=$(printf '%s\n' "$_ls_cache" | awk 'NF { print $1 }' | sort -u)
+        active_ls_names=$(printf '%s\n' "$_ls_cache" | awk 'NF && substr($0, length($1) + 1) !~ /\(EXITED/ { print $1 }' | sort -u)
         while IFS= read -r s; do
             [[ -z "$s" || "$s" == "_zs" ]] && continue
-            if ! grep -Fxq -- "$s" <<< "$active_names"; then
+            if grep -Fxq -- "$s" <<< "$active_ls_names"; then
+                _unmark_exited "$s"
+            elif ! grep -Fxq -- "$s" <<< "$all_ls_names"; then
                 printf '\033[31m%s\033[0m  (exited)\n' "$s"
             fi
         done < "$ZS_EXITED_FILE"
@@ -666,6 +693,13 @@ if [[ "${1:-}" == "--rename" ]]; then
         exit 0
     fi
     if zellij --session "$s" action rename-session "$newname" 2>/dev/null; then
+        _unmark_exited "$s"
+        _unmark_exited "$newname"
+        _ri=0
+        while (( _ri++ < 10 )); do
+            _session_is_active "$newname" && break
+            sleep 0.05
+        done
         _rename_session_window "$s" "$newname"
     else
         printf "Failed to rename session '%s'.\n" "$s"
