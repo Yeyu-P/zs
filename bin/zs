@@ -1250,16 +1250,6 @@ fi
 
 _fzf_port=""
 _fzf_key=""
-IFS=' ' read -r _fzf_port _fzf_key < <(
-    python3 - <<'PY' 2>/dev/null || true
-import secrets, socket
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1], secrets.token_hex(16))
-s.close()
-PY
-)
-
 fzf_args=(
     --multi
     --ansi
@@ -1282,6 +1272,20 @@ fzf_args=(
     --bind="f:execute-silent(\"$SCRIPT\" --token --force {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+deselect-all"
     --bind="r:execute(\"$SCRIPT\" --token --rename {1})+reload(\"$SCRIPT\" --list-sessions --fzf)"
 )
+
+if printf '\n' | fzf --filter='' --bind="resize:refresh-preview" >/dev/null 2>&1; then
+    fzf_args+=(--bind="resize:refresh-preview")
+else
+    IFS=' ' read -r _fzf_port _fzf_key < <(
+        python3 - <<'PY' 2>/dev/null || true
+import secrets, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1], secrets.token_hex(16))
+s.close()
+PY
+    )
+fi
 
 if [[ -n "$_fzf_port" && -n "$_fzf_key" ]]; then
     export FZF_API_KEY="$_fzf_key"
