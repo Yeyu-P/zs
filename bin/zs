@@ -885,8 +885,16 @@ fi
 
 # ── Session list ───────────────────────────────────────────────────────────────
 if [[ "${1:-}" == "--list-sessions" ]]; then
+    shift
     _fzf_list=0
-    [[ "${2:-}" == "--fzf" ]] && _fzf_list=1
+    _include_new=1
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --fzf)    _fzf_list=1 ;;
+            --no-new) _include_new=0 ;;
+        esac
+        shift
+    done
     _ls_cache=$(_clean_zellij_ls)
     mkdir -p "$ZS_STATE_DIR"
     _list_py=$(cat <<'PY'
@@ -899,6 +907,7 @@ import sys
 import tempfile
 
 fzf = os.environ.get("ZS_FZF_LIST") == "1"
+include_new = os.environ.get("ZS_INCLUDE_NEW", "1") == "1"
 exited_file = os.environ.get("ZS_EXITED_FILE", "")
 lock_file = os.environ.get("ZS_EXITED_LOCK", "")
 new_label = os.environ.get("ZS_NEW_SESSION_LABEL", "")
@@ -1032,14 +1041,15 @@ if exited_file and lock_file:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
             lock_fd.close()
 
-if fzf:
-    print(f"N:\t{new_label}")
-else:
-    print(new_label)
+if include_new:
+    if fzf:
+        print(f"N:\t{new_label}")
+    else:
+        print(new_label)
 PY
 )
     printf '%s\n' "$_ls_cache" \
-        | ZS_FZF_LIST="$_fzf_list" ZS_EXITED_FILE="$ZS_EXITED_FILE" ZS_EXITED_LOCK="$ZS_EXITED_LOCK" ZS_NEW_SESSION_LABEL="$ZS_NEW_SESSION_LABEL" \
+        | ZS_FZF_LIST="$_fzf_list" ZS_INCLUDE_NEW="$_include_new" ZS_EXITED_FILE="$ZS_EXITED_FILE" ZS_EXITED_LOCK="$ZS_EXITED_LOCK" ZS_NEW_SESSION_LABEL="$ZS_NEW_SESSION_LABEL" \
           python3 -c "$_list_py"
     exit 0
 fi
@@ -1232,10 +1242,10 @@ sessions=$("$SCRIPT" --list-sessions --fzf)
 
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     fzf_header="$HEADER_TTY"
-    search_keys="a,A,k,d,f,r,/"
+    search_keys="a,A,k,d,f,r,/,ctrl-r"
 else
     fzf_header="$HEADER"
-    search_keys="a,k,d,f,r,/"
+    search_keys="a,k,d,f,r,/,ctrl-r"
 fi
 
 _fzf_port=""
@@ -1265,8 +1275,8 @@ fzf_args=(
     --bind="ctrl-c:abort"
     --bind="ctrl-a:select-all"
     --bind="ctrl-r:reload(\"$SCRIPT\" --list-sessions --fzf)+refresh-preview"
-    --bind="esc:track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )"
-    --bind="/:enable-search+unbind($search_keys)+change-prompt(search > )"
+    --bind="esc:track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )+reload(\"$SCRIPT\" --list-sessions --fzf)"
+    --bind="/:enable-search+unbind($search_keys)+change-prompt(search > )+reload(\"$SCRIPT\" --list-sessions --fzf --no-new)"
     --bind="k:execute-silent(\"$SCRIPT\" --token --kill {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+deselect-all"
     --bind="d:execute-silent(\"$SCRIPT\" --token --delete {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+refresh-preview+deselect-all"
     --bind="f:execute-silent(\"$SCRIPT\" --token --force {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+deselect-all"
