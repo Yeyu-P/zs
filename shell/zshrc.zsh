@@ -6,6 +6,7 @@ _ghostty_auto_zellij() {
     [[ $- == *i* ]] || return
     [[ "${GHOSTTY_AUTO_ZELLIJ:-0}" == "1" ]] || return
     [[ "${ZS_SUPPRESS_AUTO_ZELLIJ:-0}" == "1" ]] && return
+    [[ -z "${SSH_CONNECTION:-}" && -z "${SSH_TTY:-}" ]] || return
     [[ "${TERM_PROGRAM:-}" == "ghostty" ]] || return
     [[ -z "${ZELLIJ:-}" ]] || return
     command -v zellij >/dev/null 2>&1 || return
@@ -39,7 +40,7 @@ _ghostty_auto_zellij() {
         fi
     fi
 
-    zellij attach --create "$session_name"
+    exec zellij attach --create "$session_name"
 }
 
 _ghostty_auto_zellij
