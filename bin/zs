@@ -2,8 +2,8 @@
 # zs — Zellij session manager
 
 SCRIPT=$(realpath "$0")
-ZS_MANAGER_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE ZS_SUPPRESS_AUTO_ZELLIJ=1)
-ZS_SESSION_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST -u ZS_SUPPRESS_AUTO_ZELLIJ)
+ZS_MANAGER_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u FZF_API_KEY ZS_SUPPRESS_AUTO_ZELLIJ=1)
+ZS_SESSION_ENV=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u ZS_INNER -u ZS_TTY -u ZS_TARGET_FILE -u ZS_MAXIMIZE_HOST -u ZS_FULLSCREEN_HOST -u ZS_SUPPRESS_AUTO_ZELLIJ -u FZF_API_KEY)
 ZS_STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zs"
 ZS_EXITED_FILE="$ZS_STATE_DIR/exited-sessions"
 ZS_EXITED_LOCK="$ZS_STATE_DIR/exited-sessions.lock"
@@ -1219,7 +1219,14 @@ if [[ "${ZS_TTY:-0}" == "1" ]]; then
     export ZS_TARGET_FILE
     ZS_TARGET_FILE=$(mktemp "${TMPDIR:-/tmp}/zs_target_XXXXXX")
 fi
-trap 'rm -f "${ZS_TARGET_FILE:-}"; stty sane 2>/dev/null; tput cnorm 2>/dev/null; exit 0' INT TERM HUP
+_resize_watcher_pid=""
+_cleanup_main() {
+    [[ -n "${_resize_watcher_pid:-}" ]] && kill "$_resize_watcher_pid" 2>/dev/null || true
+    rm -f "${ZS_TARGET_FILE:-}"
+    stty sane 2>/dev/null || true
+    tput cnorm 2>/dev/null || true
+}
+trap '_cleanup_main; exit 0' INT TERM HUP
 
 sessions=$("$SCRIPT" --list-sessions --fzf)
 
@@ -1230,6 +1237,18 @@ else
     fzf_header="$HEADER"
     search_keys="a,k,d,f,r,/"
 fi
+
+_fzf_port=""
+_fzf_key=""
+IFS=' ' read -r _fzf_port _fzf_key < <(
+    python3 - <<'PY' 2>/dev/null || true
+import secrets, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1], secrets.token_hex(16))
+s.close()
+PY
+)
 
 fzf_args=(
     --multi
@@ -1254,6 +1273,56 @@ fzf_args=(
     --bind="r:execute(\"$SCRIPT\" --token --rename {1})+reload(\"$SCRIPT\" --list-sessions --fzf)"
 )
 
+if [[ -n "$_fzf_port" && -n "$_fzf_key" ]]; then
+    export FZF_API_KEY="$_fzf_key"
+    fzf_args+=(--listen="127.0.0.1:$_fzf_port")
+    python3 - "$_fzf_port" "$_fzf_key" "$$" <<'PY' >/dev/null 2>&1 &
+import fcntl, os, struct, sys, termios, time
+
+port, key, parent_pid = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+try:
+    tty_fd = os.open("/dev/tty", os.O_RDONLY)
+except OSError:
+    sys.exit(0)
+
+def get_size():
+    buf = fcntl.ioctl(tty_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+    rows, cols, _, _ = struct.unpack("HHHH", buf)
+    return rows, cols
+
+def send_refresh():
+    import http.client
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        conn.request("POST", "/", body=b"refresh-preview", headers={"x-api-key": key})
+        conn.getresponse().read()
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+last = get_size()
+pending_since = None
+try:
+    while True:
+        time.sleep(0.08)
+        if os.getppid() != parent_pid:
+            break
+        cur = get_size()
+        if cur != last:
+            last = cur
+            pending_since = time.monotonic()
+        elif pending_since is not None and time.monotonic() - pending_since >= 0.08:
+            pending_since = None
+            send_refresh()
+finally:
+    os.close(tty_fd)
+PY
+    _resize_watcher_pid=$!
+fi
+
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     fzf_args+=(
         --bind="a:execute-silent(\"$SCRIPT\" --token --attach {1})+abort"
@@ -1270,6 +1339,10 @@ else
 fi
 
 printf '%s\n' "$sessions" | fzf "${fzf_args[@]}" > /dev/null
+
+[[ -n "${_resize_watcher_pid:-}" ]] && kill "$_resize_watcher_pid" 2>/dev/null || true
+wait "$_resize_watcher_pid" 2>/dev/null || true
+_resize_watcher_pid=""
 
 stty sane 2>/dev/null
 tput cnorm 2>/dev/null
