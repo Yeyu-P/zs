@@ -89,14 +89,14 @@ If the host PC still has a smaller Ghostty window attached to the same session, 
 
 | Key | Action |
 | --- | --- |
-| `a` | Attach, focus window, or resurrect selected session |
+| `Enter`, `a` | Attach, focus window, or resurrect selected session |
 | `A` | *(SSH/TTY)* Maximize matching host Ghostty window, then attach / switch |
 | `k` | Kill selected session(s) and keep as `(exited)` |
 | `d` | Delete selected exited session(s) |
 | `f` | Force-delete selected session(s) and stale server/socket/cache state |
 | `r` | Rename selected active session (or name a new session) |
-| `/` | Enter search mode (`Esc` exits search on the highlighted match) |
-| `Enter` | Toggle multi-select |
+| `/` | Enter search mode (`Enter` attaches directly; `Esc` exits search on match) |
+| `Tab` / `Shift-Tab` | Toggle multi-select |
 | `Ctrl-A` | Select all |
 | `Ctrl-C` | Close `zs` |
 

@@ -1066,14 +1066,14 @@ Environment:
   ZS_MAXIMIZE_HOST=1      Same as --maximize-host
 
 Keys inside zs:
-  a        attach / resurrect selected session
+  Enter, a attach / resurrect selected session
   A        (SSH/TTY) maximize host Ghostty window, then attach / switch
   k        kill selected session(s); keep as exited
   d        delete selected exited session(s)
   f        force-delete selected session(s) and stale state
   r        rename selected session (or name a new session)
-  /        search mode (Esc to return to action mode on match)
-  Enter    toggle multi-select
+  /        search mode (Enter to attach directly, Esc to return to action mode)
+  Tab      toggle multi-select (Shift-Tab toggles upward)
   Ctrl-A   select all
   Ctrl-C   close zs
 EOF
@@ -1115,7 +1115,6 @@ fzf_args=(
     --preview="timeout 6 \"$SCRIPT\" --token --preview {1} 2>/dev/null || echo '(preview timeout)'"
     --preview-window="right:50%:wrap"
     --bind="ctrl-c:abort"
-    --bind="return:toggle"
     --bind="ctrl-a:select-all"
     --bind="esc:track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )"
     --bind="/:enable-search+unbind($search_keys)+change-prompt(search > )"
@@ -1128,6 +1127,7 @@ fzf_args=(
 if [[ "${ZS_TTY:-0}" == "1" ]]; then
     fzf_args+=(
         --bind="a:execute-silent(\"$SCRIPT\" --token --attach {1})+abort"
+        --bind="return:execute-silent(\"$SCRIPT\" --token --attach {1})+abort"
         --bind="A:execute-silent(\"$SCRIPT\" --token --attach-fullscreen {1})+abort"
     )
 else
@@ -1135,6 +1135,7 @@ else
     fzf_args+=(
         --height=100%
         --bind="a:execute-silent(\"$SCRIPT\" --token --attach {1})+reload(\"$SCRIPT\" --list-sessions --fzf)"
+        --bind="return:execute-silent(\"$SCRIPT\" --token --attach {1})+track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )+reload(\"$SCRIPT\" --list-sessions --fzf)"
     )
 fi
 
