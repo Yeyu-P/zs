@@ -537,6 +537,10 @@ while [[ $# -gt 0 ]]; do
             export ZS_MAXIMIZE_HOST=1
             shift
             ;;
+        --restart)
+            ZS_RESTART=1
+            shift
+            ;;
         *)
             break
             ;;
@@ -548,6 +552,14 @@ if [[ -z "${ZS_INNER:-}" && $# -eq 0 ]]; then
         export ZS_TTY=1
         export ZS_INNER=1
     else
+        if [[ "${ZS_RESTART:-0}" != "1" ]] && _session_is_active _zs && _focus_session_window _zs; then
+            _busy_pid=$(cat "$ZS_STATE_DIR/rename.busy" 2>/dev/null || true)
+            if [[ ! "$_busy_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$_busy_pid" 2>/dev/null; then
+                zellij --session _zs action write 18 >/dev/null 2>&1 || true
+            fi
+            exit 0
+        fi
+
         mkdir -p "$ZS_STATE_DIR"
         _mgr_pid_file="$ZS_STATE_DIR/manager.pid"
         printf '%s\n' "$$" > "$_mgr_pid_file"
@@ -984,6 +996,10 @@ if [[ "${1:-}" == "--attach" || "${1:-}" == "--attach-fullscreen" ]]; then
 fi
 
 if [[ "${1:-}" == "--rename" ]]; then
+    mkdir -p "$ZS_STATE_DIR"
+    _busy_file="$ZS_STATE_DIR/rename.busy"
+    printf '%s\n' "$$" > "$_busy_file"
+    trap 'rm -f "$_busy_file"' EXIT
     _resolve_name_into s "${2:-}"
     [[ -z "$s" ]] && exit 0
     if [[ "$s" == "$ZS_NEW_SESSION_LABEL" ]]; then
@@ -1060,6 +1076,7 @@ with --tty.
 Options:
   -t, --tty, --in-place   Run in the current terminal without Ghostty
   -F, --maximize-host     Maximize matching host Ghostty window before SSH attach
+  --restart               Force recreate the _zs manager window instead of focusing it
   -h, --help              Show this help
 
 Environment:
@@ -1074,6 +1091,7 @@ Keys inside zs:
   r        rename selected session (or name a new session)
   /        search mode (Enter to attach directly, Esc to return to action mode)
   Tab      toggle multi-select (Shift-Tab toggles upward)
+  Ctrl-R   refresh session list
   Ctrl-A   select all
   Ctrl-C   close zs
 EOF
@@ -1116,6 +1134,7 @@ fzf_args=(
     --preview-window="right:50%:wrap"
     --bind="ctrl-c:abort"
     --bind="ctrl-a:select-all"
+    --bind="ctrl-r:reload(\"$SCRIPT\" --list-sessions --fzf)+refresh-preview"
     --bind="esc:track+disable-search+clear-query+rebind($search_keys)+change-prompt(zellij > )"
     --bind="/:enable-search+unbind($search_keys)+change-prompt(search > )"
     --bind="k:execute-silent(\"$SCRIPT\" --token --kill {+1})+reload(\"$SCRIPT\" --list-sessions --fzf)+deselect-all"
